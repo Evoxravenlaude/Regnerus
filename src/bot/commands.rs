@@ -11,19 +11,26 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::app::App;
+use crate::app::Prompt;
 use crate::bot::cards::{self, TransferRow, WalletView};
-use crate::bot::telegram::{Card, answer_callback, edit, send};
+use crate::bot::png;
+use crate::bot::telegram::{Card, answer_callback, delete, edit, edit_photo, send, send_photo};
 use crate::model::*;
 use crate::store::StoreResult;
 use crate::util::{esc, is_solana_address, short};
 
-const PRIVATE_NOTICE: &str = "This bot is private. Ask for an invite code, then send <code>/start CODE</code>.";
+const PRIVATE_NOTICE: &str = "🔒 This bot is private. Ask for an invite code, then send <code>/start CODE</code>.";
 const RECENT_TRADES: i64 = 8;
 
 /// The entity id in `12` or `E#12`.
 fn entity_id_of(text: &str) -> Option<EntityId> {
     let digits = text.trim().trim_start_matches(['E', 'e']).trim_start_matches('#');
     digits.parse::<EntityId>().ok().filter(|id| *id > 0)
+}
+
+/// A list's page from `/entities 2`: counted from 1 by people, from 0 here.
+pub(crate) fn page_arg(args: &[&str]) -> usize {
+    args.first().and_then(|a| a.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1)
 }
 
 /// A ten-character code from the process's random hasher keys. Good enough
@@ -46,7 +53,7 @@ fn invite_code() -> String {
 
 fn problem(error: impl std::fmt::Display) -> Card {
     log::error!("command failed: {error}");
-    Card::text("Something went wrong on my side. It is in the log.")
+    Card::disposable("⚠️ Something went wrong on my side. It is in the log.")
 }
 
 impl App {
@@ -107,8 +114,201 @@ impl App {
                 return;
             }
         };
+        // Last time's short notices go as the next message comes, as in mntin.
+        self.clear_ephemerals(account.id).await;
+        // A command always wins over a question the bot was waiting on.
+        if text.starts_with('/') {
+            self.prompts.lock().remove(&account.id);
+        } else {
+            let waiting = self.prompts.lock().get(&account.id).cloned();
+            if let Some(prompt) = waiting {
+                let ttl = self.settings.prompt_ttl_s as i64;
+                if ttl > 0 && self.now() - prompt.asked_at > ttl {
+                    // Too late to be an answer: it is read as an ordinary message.
+                    self.prompts.lock().remove(&account.id);
+                } else {
+                    let message_id = message.get("message_id").and_then(Value::as_i64);
+                    self.answer_prompt(&account, prompt, text, message_id).await;
+                    return;
+                }
+            }
+        }
         let card = self.run_command(&account, text).await;
-        send(self.tg.as_ref(), chat, &card).await;
+        let command = text.split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("").to_ascii_lowercase();
+        let png = if matches!(command.as_str(), "/start" | "/menu") { self.home_png(&account).await } else { None };
+        self.show(account.id, chat, None, false, &card, png).await;
+    }
+
+    /// Sends a card. A disposable one is remembered, and deleted after
+    /// `EPHEMERAL_TTL_SECONDS` or at the user's next button or message.
+    async fn reply(self: &Arc<Self>, user: i64, chat: i64, card: &Card) -> Option<i64> {
+        let sent = send(self.tg.as_ref(), chat, card).await;
+        if card.ephemeral
+            && let Some(message_id) = sent
+        {
+            self.ephemerals.lock().entry(user).or_default().push((chat, message_id));
+            let ttl = self.settings.ephemeral_ttl_s;
+            if ttl > 0 {
+                let app = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(ttl)).await;
+                    let still_there = {
+                        let mut notes = app.ephemerals.lock();
+                        let list = notes.entry(user).or_default();
+                        let before = list.len();
+                        list.retain(|note| *note != (chat, message_id));
+                        list.len() != before
+                    };
+                    if still_there {
+                        delete(app.tg.as_ref(), chat, message_id).await;
+                    }
+                });
+            }
+        }
+        sent
+    }
+
+    /// Deletes the disposable notices still in this user's chat.
+    async fn clear_ephemerals(&self, user: i64) {
+        let notes = self.ephemerals.lock().remove(&user).unwrap_or_default();
+        for (chat, message_id) in notes {
+            delete(self.tg.as_ref(), chat, message_id).await;
+        }
+    }
+
+    /// Puts a screen where it belongs, as mntin's `card_show` does. `over`
+    /// is the message it replaces, if any; `over_photo` says that message is
+    /// a picture. A picture replaces a picture in place; between a picture
+    /// and text the old message is deleted and the new one sent, since
+    /// Telegram cannot turn one into the other. When a picture cannot be
+    /// sent, the text screen is shown.
+    async fn show(self: &Arc<Self>, user: i64, chat: i64, over: Option<i64>, over_photo: bool, card: &Card, png: Option<Vec<u8>>) {
+        match (over, png) {
+            (Some(message_id), Some(png)) if over_photo => {
+                if !edit_photo(self.tg.as_ref(), chat, message_id, png, card).await {
+                    delete(self.tg.as_ref(), chat, message_id).await;
+                    self.reply(user, chat, card).await;
+                }
+            }
+            (Some(message_id), Some(png)) => {
+                if send_photo(self.tg.as_ref(), chat, png, card).await.is_some() {
+                    delete(self.tg.as_ref(), chat, message_id).await;
+                } else {
+                    edit(self.tg.as_ref(), chat, message_id, card).await;
+                }
+            }
+            (Some(message_id), None) if over_photo => {
+                delete(self.tg.as_ref(), chat, message_id).await;
+                self.reply(user, chat, card).await;
+            }
+            (Some(message_id), None) => {
+                edit(self.tg.as_ref(), chat, message_id, card).await;
+            }
+            (None, Some(png)) => {
+                if send_photo(self.tg.as_ref(), chat, png, card).await.is_none() {
+                    self.reply(user, chat, card).await;
+                }
+            }
+            (None, None) => {
+                self.reply(user, chat, card).await;
+            }
+        }
+    }
+
+    /// The home screen's picture, drawn off the async threads; `None` with
+    /// `CARDS=off` or when drawing fails (the text screen is shown).
+    async fn home_png(&self, account: &Account) -> Option<Vec<u8>> {
+        if !self.settings.cards {
+            return None;
+        }
+        let live = self.trade_settings(account.id).await.live && self.settings.is_live();
+        let mode = if live { PositionMode::Live } else { PositionMode::Paper };
+        let positions = self.store.positions_of_account(account.id, 0).await.ok()?;
+        let closed: Vec<&Position> = positions.iter().filter(|p| p.mode == mode && p.status == PositionStatus::Closed).collect();
+        let follows = self.store.follows_of_account(account.id).await.ok()?;
+        let view = png::HomeCard {
+            live,
+            pnl_lamports: closed.iter().map(|p| p.pnl_lamports()).sum(),
+            closed: closed.len(),
+            won: closed.iter().filter(|p| p.pnl_lamports() > 0).count(),
+            following: follows.iter().filter(|f| f.mode != FollowMode::Off).count(),
+            open: positions.iter().filter(|p| p.is_open()).count(),
+            candidates: self.store.wallets_in_state(WalletState::Candidate).await.ok()?.len(),
+            now: self.now(),
+        };
+        match tokio::task::spawn_blocking(move || png::home_card(&view)).await {
+            Ok(Ok(png)) => Some(png),
+            Ok(Err(error)) => {
+                log::warn!("home card for {} not drawn: {error}", account.id);
+                None
+            }
+            Err(error) => {
+                log::warn!("home card for {} not drawn: {error}", account.id);
+                None
+            }
+        }
+    }
+
+    /// Drops a question nobody answered in `PROMPT_TTL_SECONDS`, and puts back
+    /// the screen it was asked from.
+    fn expire_prompt_later(self: &Arc<Self>, account: &Account, id: u64) {
+        let ttl = self.settings.prompt_ttl_s;
+        if ttl == 0 {
+            return;
+        }
+        let (app, account) = (self.clone(), account.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(ttl)).await;
+            let expired = {
+                let mut prompts = app.prompts.lock();
+                match prompts.get(&account.id) {
+                    Some(prompt) if prompt.id == id => prompts.remove(&account.id),
+                    _ => None,
+                }
+            };
+            let Some(prompt) = expired else { return };
+            let Some((_, _, back)) = cards::prompt_text(&prompt.key) else { return };
+            let (_, card, _) = app.menu(&account, back).await;
+            if let Some(mut card) = card {
+                card.text = format!("⌛ That question timed out.\n\n{}", card.text);
+                edit(app.tg.as_ref(), prompt.chat, prompt.message_id, &card).await;
+            }
+        });
+    }
+
+    /// A typed answer to a prompt. Settings go through `/set`, so they take
+    /// exactly what it takes; a refused value asks again. Everything else
+    /// runs its command. The answer replaces the question's card in place
+    /// and the typed message is removed, as in mntin.
+    async fn answer_prompt(self: &Arc<Self>, account: &Account, prompt: Prompt, text: &str, typed: Option<i64>) {
+        let Some((_, _, back)) = cards::prompt_text(&prompt.key) else {
+            self.prompts.lock().remove(&account.id);
+            return;
+        };
+        let card = if back == "settings" {
+            let reply = self.run_command(account, &format!("/set {} {}", prompt.key, text.trim())).await;
+            if reply.text.starts_with("Usage") {
+                let now = cards::setting_now(&self.trade_settings(account.id).await, &prompt.key);
+                cards::prompt_card(&prompt.key, now.as_deref(), Some(&format!("<code>{}</code> was not taken.", esc(text.trim()))))
+            } else {
+                self.prompts.lock().remove(&account.id);
+                let mut card = cards::with_nav(reply, "home", None);
+                card.text = format!("✅ Saved.\n\n{}", card.text);
+                card
+            }
+        } else {
+            self.prompts.lock().remove(&account.id);
+            let reply = match prompt.key.as_str() {
+                "track" => self.run_command(account, text).await,
+                "find" => self.find_entities(account, text).await.unwrap_or_else(problem),
+                other => self.run_command(account, &format!("/{other} {}", text.trim())).await,
+            };
+            cards::with_nav(reply, back, None)
+        };
+        edit(self.tg.as_ref(), prompt.chat, prompt.message_id, &card).await;
+        if let Some(typed) = typed {
+            delete(self.tg.as_ref(), prompt.chat, typed).await;
+        }
     }
 
     /// Runs one line of text as this account and returns the reply.
@@ -121,22 +321,23 @@ impl App {
             return if is_solana_address(first) {
                 self.cmd_track(account, first, &args.join(" ")).await.unwrap_or_else(problem)
             } else {
-                Card::text("Paste a Solana wallet address to track it, or send /help.")
+                Card::disposable("Paste a Solana wallet address to track it. /start opens the menu, /help lists every command.")
             };
         }
         let command = first.split('@').next().unwrap_or(first).to_ascii_lowercase();
         let admin_only =
             matches!(command.as_str(), "/link" | "/unlink" | "/label" | "/unlabel" | "/labels" | "/code" | "/users" | "/merge" | "/split" | "/confirm" | "/review" | "/copyable" | "/kill" | "/unkill");
         if admin_only && !account.is_admin {
-            return Card::text("That command is for admins.");
+            return Card::disposable("🔒 That command is for admins.");
         }
         let result = match command.as_str() {
-            "/start" | "/help" => Ok(cards::help_card(account.is_admin)),
+            "/start" | "/menu" => self.home(account).await,
+            "/help" => Ok(cards::help_card(account.is_admin)),
             "/track" => match args.first() {
                 Some(address) => self.cmd_track(account, address, &args[1..].join(" ")).await,
                 None => Ok(Card::text("Usage: <code>/track ADDRESS label</code>")),
             },
-            "/entities" => self.cmd_entities(account).await,
+            "/entities" => self.cmd_entities(account, page_arg(&args)).await,
             "/entity" => match args.first().and_then(|a| entity_id_of(a)) {
                 Some(id) => self.entity_view(account, id).await,
                 None => Ok(Card::text("Usage: <code>/entity ID</code>")),
@@ -149,8 +350,8 @@ impl App {
             "/rename" => self.cmd_rename(account, &args).await,
             "/retire" => self.cmd_status(account, &args, EntityStatus::Retired).await,
             "/revive" => self.cmd_status(account, &args, EntityStatus::Tracking).await,
-            "/pause" => self.store.set_paused(account.id, true).await.map(|_| Card::text("Paused. No cards until you send /resume.")),
-            "/resume" => self.store.set_paused(account.id, false).await.map(|_| Card::text("Resumed.")),
+            "/pause" => self.store.set_paused(account.id, true).await.map(|_| Card::disposable("Paused. No cards until you send /resume.")),
+            "/resume" => self.store.set_paused(account.id, false).await.map(|_| Card::disposable("Resumed.")),
             "/health" => self.cmd_health().await,
             "/budget" => Ok(cards::budget_card(&self.budget.snapshot())),
             "/link" => self.cmd_link(account, &args).await,
@@ -162,7 +363,102 @@ impl App {
             "/users" => self.store.accounts().await.map(|accounts| cards::users_card(&accounts)),
             other => self.more_command(account, other, &args).await,
         };
-        result.unwrap_or_else(problem)
+        let mut card = result.unwrap_or_else(problem);
+        // A usage line is a nudge, not a record: it goes with the next message.
+        if card.text.starts_with("Usage") {
+            card.ephemeral = true;
+        }
+        card
+    }
+
+    /// The home screen: where this user stands, and a button for every screen.
+    pub async fn home(&self, account: &Account) -> StoreResult<Card> {
+        let follows = self.store.follows_of_account(account.id).await?;
+        let entities = self.store.entities().await?.into_iter().filter(|e| e.status != EntityStatus::Retired).count();
+        // Open positions are few; reading them all and keeping this user's is
+        // cheaper than reading this user's whole history.
+        let open = self.store.open_positions().await?.iter().filter(|p| p.account == account.id).count();
+        let candidates = self.store.wallets_in_state(WalletState::Candidate).await?.len();
+        let chose_live = self.trade_settings(account.id).await.live;
+        let server_live = self.settings.is_live();
+        Ok(cards::home_card(&cards::HomeView {
+            is_admin: account.is_admin,
+            live: chose_live && server_live,
+            live_blocked: chose_live && !server_live,
+            paused: account.paused,
+            killed: self.killed().await,
+            entities,
+            following: follows.iter().filter(|f| f.mode != FollowMode::Off).count(),
+            auto: follows.iter().filter(|f| f.mode == FollowMode::Auto).count(),
+            open,
+            candidates,
+            now: self.now(),
+        }))
+    }
+
+    /// A menu button: `m:SCREEN [ARG]` draws a screen in place of the card
+    /// the button sits on, with « Back to the screen it belongs under.
+    /// Most screens are a command's reply; Tools, Status and Admin are menus.
+    async fn menu(self: &Arc<Self>, account: &Account, screen: &str) -> (String, Option<Card>, Option<Vec<u8>>) {
+        let name = screen.split_whitespace().next().unwrap_or("home");
+        let back = match name {
+            "budget" | "weights" | "help" | "paper" => "status",
+            "labels" | "users" | "code" => "admin",
+            "wallets" => "settings",
+            _ => "home",
+        };
+        let (toast, card) = match name {
+            "home" => (String::new(), self.home(account).await.ok()),
+            "tools" => (String::new(), Some(cards::with_nav(cards::tools_card(), "home", None))),
+            "status" => {
+                let health = self.run_command(account, "/health").await;
+                (String::new(), Some(cards::with_nav(cards::status_buttons(health), "home", Some("status"))))
+            }
+            "admin" if account.is_admin => (String::new(), Some(cards::with_nav(cards::admin_card(self.killed().await), "home", Some("admin")))),
+            "pause" | "resume" => {
+                let reply = self.run_command(account, &format!("/{name}")).await;
+                // The pause flag lives on the account, so read it again.
+                let account = self.store.account(account.id).await.ok().flatten().unwrap_or_else(|| account.clone());
+                (cards::toast_of(&reply.text), self.home(&account).await.ok())
+            }
+            "kill" | "unkill" => {
+                let reply = self.run_command(account, &format!("/{name}")).await;
+                let card = if account.is_admin { cards::with_nav(cards::admin_card(self.killed().await), "home", Some("admin")) } else { reply.clone() };
+                (cards::toast_of(&reply.text), Some(card))
+            }
+            _ => {
+                let reply = self.run_command(account, &format!("/{screen}")).await;
+                // A screen that only shows is safe to redraw; one that acts
+                // (an invite code, applying weights) is not run twice by a tap.
+                let refresh = (name != "code" && !screen.starts_with("weights ")).then_some(screen);
+                (String::new(), Some(cards::with_nav(reply, back, refresh)))
+            }
+        };
+        // Home is a picture where it can be one.
+        let png = match name {
+            "home" | "pause" | "resume" => {
+                let account = self.store.account(account.id).await.ok().flatten().unwrap_or_else(|| account.clone());
+                self.home_png(&account).await
+            }
+            _ => None,
+        };
+        (toast, card, png)
+    }
+
+    /// Find: entities whose label holds the words, the entity with that id,
+    /// or the entity a wallet belongs to.
+    async fn find_entities(&self, account: &Account, typed: &str) -> StoreResult<Card> {
+        let query = typed.trim();
+        let lower = query.to_lowercase();
+        let by_id = entity_id_of(query);
+        let by_wallet = match is_solana_address(query) {
+            true => self.store.wallet(query).await?.and_then(|w| w.entity_id),
+            false => None,
+        };
+        let rows = self.entity_rows(account).await?;
+        let found: Vec<_> =
+            rows.into_iter().filter(|(entity, _, _)| Some(entity.id) == by_id || Some(entity.id) == by_wallet || (!lower.is_empty() && entity.label.to_lowercase().contains(&lower))).collect();
+        Ok(cards::entities_card(&found, 0, Some(query)))
     }
 
     async fn follow_mode(&self, account: AccountId, entity: EntityId) -> StoreResult<FollowMode> {
@@ -211,7 +507,7 @@ impl App {
                     self.store.set_follow(account.id, entity_id, FollowMode::Cards).await?;
                 }
                 let mut card = self.entity_view(account, entity_id).await?;
-                card.text = format!("Already tracked. You follow it now.\n\n{}", card.text);
+                card.text = format!("✅ <b>Already tracked. You follow it now.</b>\n\n{}", card.text);
                 return Ok(card);
             }
             return Ok(Card::text(format!("That wallet is {} for E#{entity_id}. An admin can attach it with <code>/link {} {entity_id}</code>.", existing.state, esc(address))));
@@ -252,11 +548,12 @@ impl App {
         log::info!("{} tracked {address} as {}", account.id, entity.tag());
 
         let mut card = self.entity_view(account, entity.id).await?;
-        card.text = format!("Tracking started. Its recent history is being read now; cards begin with its next trade.\n\n{}", card.text);
+        card.text = format!("✅ <b>Tracking started.</b> <i>Its recent history is being read now; cards begin with its next trade.</i>\n\n{}", card.text);
         Ok(card)
     }
 
-    async fn cmd_entities(&self, account: &Account) -> StoreResult<Card> {
+    /// Every entity that is not retired, with its linked wallets and this user's follow.
+    async fn entity_rows(&self, account: &Account) -> StoreResult<Vec<(Entity, usize, FollowMode)>> {
         let follows = self.store.follows_of_account(account.id).await?;
         let mut rows = Vec::new();
         for entity in self.store.entities().await? {
@@ -267,7 +564,11 @@ impl App {
             let follow = follows.iter().find(|f| f.entity_id == entity.id).map(|f| f.mode).unwrap_or(FollowMode::Off);
             rows.push((entity, wallets, follow));
         }
-        Ok(cards::entities_card(&rows))
+        Ok(rows)
+    }
+
+    async fn cmd_entities(&self, account: &Account, page: usize) -> StoreResult<Card> {
+        Ok(cards::entities_card(&self.entity_rows(account).await?, page, None))
     }
 
     pub(crate) async fn cmd_wallet(&self, address: &str) -> StoreResult<Card> {
@@ -455,7 +756,7 @@ impl App {
         let code = invite_code();
         self.store.create_invite(&code, uses, account.id, self.now()).await?;
         let times = if uses == 1 { "once".to_string() } else { format!("{uses} times") };
-        Ok(Card::text(format!("Invite code, good {times}:\n<code>/start {code}</code>")))
+        Ok(Card::text(format!("🎟 <b>Invite code</b>, good {times}\n<code>/start {code}</code>\n<i>Tap to copy, then send it to the person joining.</i>")))
     }
 
     /// A pressed button. `e:ID` opens an entity, `r:ID` refreshes its card,
@@ -475,6 +776,10 @@ impl App {
                 return;
             }
         };
+        // Short notices go at the next button, as in mntin.
+        self.clear_ephemerals(account.id).await;
+        let over_photo = message.and_then(|m| m.get("photo")).is_some();
+        let mut png = None;
         let parts: Vec<&str> = data.split(':').collect();
         let (toast, card, in_place) = match parts.as_slice() {
             // `e` opens an entity as a new message; `r` redraws the card it sits on.
@@ -498,19 +803,58 @@ impl App {
                 }
                 _ => ("Unknown button.".to_string(), None, false),
             },
+            // Close on the home screen removes it.
+            ["m", "close"] => {
+                if let (Some(chat), Some(message_id)) = (chat, message_id) {
+                    delete(self.tg.as_ref(), chat, message_id).await;
+                }
+                (String::new(), None, true)
+            }
+            ["m", screen] => {
+                // Leaving a question by any button drops it.
+                self.prompts.lock().remove(&account.id);
+                let (toast, card, picture) = self.menu(&account, screen).await;
+                png = picture;
+                (toast, card, true)
+            }
+            // A setting's button: the question replaces the card, and the
+            // next plain message is the answer.
+            ["p", key] => match (cards::prompt_text(key), chat, message_id) {
+                (Some(_), Some(chat), Some(message_id)) => {
+                    let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    self.prompts.lock().insert(account.id, Prompt { key: key.to_string(), chat, message_id, id, asked_at: self.now() });
+                    self.expire_prompt_later(&account, id);
+                    let now = cards::setting_now(&self.trade_settings(account.id).await, key);
+                    (String::new(), Some(cards::prompt_card(key, now.as_deref(), None)), true)
+                }
+                _ => ("Unknown button.".to_string(), None, false),
+            },
+            // A toggle on the settings card: the same /live or /set a typed
+            // command runs, then the card is drawn again.
+            ["s", key, value] => {
+                let command = if *key == "live" { format!("/live {value}") } else { format!("/set {key} {value}") };
+                let reply = self.run_command(&account, &command).await;
+                let toast = if *key == "live" {
+                    cards::toast_of(&reply.text)
+                } else if reply.text.starts_with("Usage") {
+                    "That value was not taken.".to_string()
+                } else {
+                    "Saved.".to_string()
+                };
+                let card = self.run_command(&account, "/settings").await;
+                (toast, Some(cards::with_nav(card, "home", Some("settings"))), true)
+            }
+            // Track and Trail under a wallet or a walk; Merge under a merge hint.
+            ["a", address] => (String::new(), Some(self.run_command(&account, address).await), false),
+            ["t", address] => (String::new(), Some(self.run_command(&account, &format!("/trail {address}")).await), false),
+            ["g", from, into] => (String::new(), Some(self.run_command(&account, &format!("/merge {from} {into}")).await), false),
             other => self.more_callback(&account, other).await,
         };
         answer_callback(self.tg.as_ref(), callback_id, &toast).await;
         let (Some(card), Some(chat)) = (card, chat) else { return };
         // A follow toggle redraws the entity card it sits on. Opening an
         // entity from a trade card sends a new message, so the trade stays.
-        match message_id {
-            Some(message_id) if in_place => {
-                edit(self.tg.as_ref(), chat, message_id, &card).await;
-            }
-            _ => {
-                send(self.tg.as_ref(), chat, &card).await;
-            }
-        }
+        let over = message_id.filter(|_| in_place);
+        self.show(account.id, chat, over, over_photo, &card, png).await;
     }
 }

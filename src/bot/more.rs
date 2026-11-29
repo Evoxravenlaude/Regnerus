@@ -39,14 +39,14 @@ impl App {
                     rows.push((wallet, entity));
                 }
                 rows.sort_by_key(|(wallet, _)| std::cmp::Reverse(wallet.score));
-                Ok(cards::candidates_card(&rows))
+                Ok(cards::candidates_card(&rows, crate::bot::commands::page_arg(args)))
             }
             "/confirm" => match args.first().filter(|a| is_solana_address(a)) {
                 Some(address) => Ok(Card::text(self.do_confirm(account, address).await?)),
                 None => Ok(Card::text("Usage: <code>/confirm ADDRESS</code>")),
             },
             "/review" => match args.first().filter(|a| is_solana_address(a)) {
-                Some(address) => Ok(Card::text(self.do_review(address).await?)),
+                Some(address) => Ok(Card::disposable(self.do_review(address).await?)),
                 None => Ok(Card::text("Usage: <code>/review ADDRESS</code>")),
             },
             "/merge" => self.cmd_merge(args).await,
@@ -67,7 +67,7 @@ impl App {
                         return Ok(Card::text("Nothing to change: no signal has enough settled cases, or the measured points equal the current ones."));
                     }
                     let lines: Vec<String> = changed.iter().map(|(kind, old, new)| format!("• {kind}: {old} → {new}")).collect();
-                    return Ok(Card::text(format!("<b>Points changed</b>\n{}\nCandidates were judged again with the new points.", lines.join("\n"))));
+                    return Ok(Card::text(format!("⚖️ <b>Points changed</b>\n{}\n<i>Candidates were judged again with the new points.</i>", lines.join("\n"))));
                 }
                 Ok(cards::weights_card(&self.calibration().await?, account.is_admin))
             }
@@ -85,10 +85,12 @@ impl App {
                 };
                 self.save_settings(account.id, &settings).await?;
                 Ok(Card::text(match (settings.live, self.settings.is_live(), self.trading_wallet(account.id).await.is_some()) {
-                    (false, _, _) => "Paper mode: your copies are simulated at the quoted price.".to_string(),
-                    (true, false, _) => "Saved, but the server's live switch is off, so your copies stay on paper. An admin turns it on with EXECUTION_LIVE_MODE and EXECUTION_LIVE_ACK.".to_string(),
-                    (true, true, false) => "Live is on, but you have no trading wallet yet. See /wallets.".to_string(),
-                    (true, true, true) => "LIVE: copies on auto now send real orders from your trading wallet.".to_string(),
+                    (false, _, _) => "📄 Paper mode: your copies are simulated at the quoted price.".to_string(),
+                    (true, false, _) => {
+                        "📄 Saved, but the server's live switch is off, so your copies stay on paper. An admin turns it on with EXECUTION_LIVE_MODE and EXECUTION_LIVE_ACK.".to_string()
+                    }
+                    (true, true, false) => "⚠️ Live is on, but you have no trading wallet yet. See /wallets.".to_string(),
+                    (true, true, true) => "🔴 LIVE: copies on auto now send real orders from your trading wallet.".to_string(),
                 }))
             }
             "/wallets" => self.cmd_wallets(account).await,
@@ -105,20 +107,20 @@ impl App {
                 Ok(cards::paper_card(&rows))
             }
             "/close" => match args.first().and_then(|a| a.trim_start_matches('#').parse::<i64>().ok()) {
-                Some(id) => Ok(Card::text(self.do_close(account, id).await?)),
+                Some(id) => Ok(Card::disposable(self.do_close(account, id).await?)),
                 None => Ok(Card::text("Usage: <code>/close ID</code> (the number from /positions)")),
             },
             "/kill" => {
                 self.store.set_state("kill", "1").await?;
                 log::warn!("{} stopped all new copies", account.id);
-                Ok(Card::text("Stopped. No new copies are opened, on paper or live. Open positions still follow their exit rules. /unkill restarts."))
+                Ok(Card::text("⛔ <b>Stopped.</b> No new copies are opened, on paper or live. Open positions still follow their exit rules. /unkill restarts."))
             }
             "/unkill" => {
                 self.store.set_state("kill", "0").await?;
-                Ok(Card::text("Copying is on again."))
+                Ok(Card::text("▶️ Copying is on again."))
             }
             "/copyable" => self.cmd_copyable(args).await,
-            _ => Ok(Card::text("I do not know that command. Send /help.")),
+            _ => Ok(Card::disposable("I do not know that command. /start opens the menu, /help lists every command.")),
         }
     }
 
@@ -130,8 +132,8 @@ impl App {
         let days = args.get(1).and_then(|d| d.parse::<i64>().ok()).filter(|d| (1..=365).contains(d)).unwrap_or(self.settings.walk_days);
         let min_lamports = args.get(2).and_then(|m| lamports_of(m)).unwrap_or(self.settings.walk_min_lamports);
         self.enqueue("walk", address, None, json!({ "days": days, "min_lamports": min_lamports, "chat": account.id }), 0).await;
-        Ok(Card::text(format!(
-            "Walking the trail of <code>{}</code>: {days} days, flows of {} SOL and up, at most {} hops, {} wallets and {} credits. The result arrives here.",
+        Ok(Card::disposable(format!(
+            "🧭 <b>Walking the trail</b> of <code>{}</code>\n<i>{days} days, flows of {} SOL and up, at most {} hops, {} wallets and {} credits. The result arrives here.</i>",
             esc(address),
             fmt_units(min_lamports, 9, 2),
             self.settings.walk_hops,
@@ -144,7 +146,7 @@ impl App {
         let Some(mint) = args.first().filter(|a| is_solana_address(a)) else { return Ok(Card::text("Usage: <code>/map MINT</code>")) };
         // Queued like the rest of the forensics, so a slow map never holds up other commands.
         self.enqueue("map", mint, None, json!({ "chat": account.id }), 0).await;
-        Ok(Card::text(format!("Building the holder map of <code>{}</code>. It arrives here.", esc(mint))))
+        Ok(Card::disposable(format!("🫧 <b>Building the holder map</b> of <code>{}</code>\n<i>It arrives here.</i>", esc(mint))))
     }
 
     async fn do_confirm(self: &Arc<Self>, account: &Account, address: &str) -> StoreResult<String> {
@@ -189,7 +191,7 @@ impl App {
             return Ok(Card::text("Give two different entities that exist."));
         }
         let moved = self.merge_entities(from, into).await?;
-        Ok(Card::text(format!("Merged. {} moved from E#{from} into E#{into}; E#{from} is retired. Open copies were not touched.", crate::util::count(moved, "wallet", "wallets"))))
+        Ok(Card::text(format!("🔀 Merged. {} moved from E#{from} into E#{into}; E#{from} is retired. Open copies were not touched.", crate::util::count(moved, "wallet", "wallets"))))
     }
 
     async fn save_settings(&self, account: AccountId, settings: &TradeSettings) -> StoreResult<()> {
@@ -227,19 +229,23 @@ impl App {
         let provider = self.keys().map(|k| k.name()).unwrap_or("none");
         let Some(wallet) = self.trading_wallet(account.id).await else {
             return Ok(Card::text(format!(
-                "You have no trading wallet. It is only needed for live copies; paper copies need none.\n<code>/newwallet</code> makes one and stores its key in the secrets manager.\n<code>/usewallet NAME</code> points at a key you stored there yourself under NAME.\nKeys are held by the secrets provider ({provider}), never in the database."
+                "👛 <b>Trading wallet</b>\nYou have no trading wallet. It is only needed for live copies; paper copies need none.\n\n<code>/newwallet</code> makes one and stores its key in the secrets manager.\n<code>/usewallet NAME</code> points at a key you stored there yourself under NAME.\n<i>Keys are held by the secrets provider ({provider}), never in the database.</i>"
             )));
         };
         let held = match balance(self.rpc.as_ref(), &wallet.address, Lane::Watch).await {
             Ok(lamports) => format!("{} SOL", fmt_units(lamports, 9, 4)),
             Err(error) => format!("balance unknown ({error})"),
         };
-        Ok(Card::text(format!(
-            "<b>Trading wallet</b>\n<code>{}</code>\n{held} · key held by {provider} as <code>{}</code>\nFund it only with what you are willing to trade. {} SOL stays in it on buys for fees.",
-            esc(&wallet.address),
-            esc(&wallet.secret_ref),
-            fmt_units(self.settings.sol_reserve_lamports, 9, 3)
-        )))
+        Ok(Card {
+            ephemeral: false,
+            text: format!(
+                "👛 <b>Trading wallet</b>\n<code>{}</code>\nBalance: <b>{held}</b>\n<i>Key held by {provider} as <code>{}</code>. Fund it only with what you are willing to trade. {} SOL stays in it on buys for fees.</i>",
+                esc(&wallet.address),
+                esc(&wallet.secret_ref),
+                fmt_units(self.settings.sol_reserve_lamports, 9, 3)
+            ),
+            keyboard: vec![vec![crate::bot::telegram::Button::url("Solscan", format!("https://solscan.io/account/{}", wallet.address))]],
+        })
     }
 
     async fn cmd_new_wallet(self: &Arc<Self>, account: &Account) -> StoreResult<Card> {
@@ -264,7 +270,7 @@ impl App {
         let wallet = TradingWallet { address: key.address(), secret_ref: reference };
         self.store.put_doc("twallet", &account.id.to_string(), &serde_json::to_value(&wallet).unwrap_or_default(), self.now()).await?;
         Ok(Card::text(format!(
-            "<b>Trading wallet made</b>\n<code>{}</code>\nIts key is in the secrets manager as <code>{}</code>; the bot never shows it. Fund the address with SOL, then <code>/live on</code>.",
+            "👛 <b>Trading wallet made</b>\n<code>{}</code>\nIts key is in the secrets manager as <code>{}</code>; the bot never shows it. Fund the address with SOL, then <code>/live on</code>.",
             wallet.address, wallet.secret_ref
         )))
     }
@@ -290,7 +296,7 @@ impl App {
         };
         let wallet = TradingWallet { address: key.address(), secret_ref: reference.to_string() };
         self.store.put_doc("twallet", &account.id.to_string(), &serde_json::to_value(&wallet).unwrap_or_default(), self.now()).await?;
-        Ok(Card::text(format!("Trading wallet set to <code>{}</code>. /wallets shows its balance.", wallet.address)))
+        Ok(Card::text(format!("👛 Trading wallet set to <code>{}</code>. /wallets shows its balance.", wallet.address)))
     }
 
     async fn do_close(self: &Arc<Self>, account: &Account, id: i64) -> StoreResult<String> {
