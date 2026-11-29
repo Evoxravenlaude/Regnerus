@@ -72,13 +72,14 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 
 | Command | What it does |
 | --- | --- |
+| `/start` | Home: mode, follows, open copies and candidates, with the sections as buttons (counts on the labels), Tools, Status, Admin, Refresh and Close. Screens open in place with « Back to where they came from; long lists page ten at a time with Find. `/help` lists every command |
 | a bare address, or `/track ADDRESS label` | Track a wallet as a new entity; its funder is looked up |
 | `/entities`, `/entity ID`, `/wallet ADDRESS` | What is tracked; one entity with its wallets and deposit addresses; a wallet's case file |
 | `/candidates` | Wallets waiting for a decision |
 | `/trail ADDRESS [days] [min SOL]` | Grandfunder walk |
 | `/map MINT` | Holder map of a token |
 | `/follow ID off`, `cards` or `auto [SOL]` | Cards only, or copy its buys, optionally at a size of its own |
-| `/settings`, `/set KEY VALUE`, `/live on` or `off` | Size, take profit, stop loss, max hold, caps, slippage, consensus; paper or live |
+| `/settings`, `/set KEY VALUE`, `/live on` or `off` | Size, take profit, stop loss, max hold, caps, slippage, consensus; paper or live. Each setting is a button showing its value: tap it and send any value `/set` takes |
 | `/positions`, `/close ID`, `/pnl`, `/paper` | Open copies, closing one, results, and paper results by entity |
 | `/wallets`, `/newwallet`, `/usewallet NAME` | Your trading wallet |
 | `/weights` | The calibration table |
@@ -86,6 +87,15 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 | Admin: `/link`, `/unlink`, `/confirm`, `/merge FROM INTO`, `/split ADDRESS`, `/review ADDRESS` | Corrections to who is who |
 | Admin: `/label`, `/unlabel`, `/labels`, `/copyable ID on`, `off` or `auto`, `/weights apply` | Labels, the copyable flag, measured points |
 | Admin: `/kill`, `/unkill`, `/code uses`, `/users` | Stop all new copies; access |
+
+### Screens and delivery
+
+These follow the mntin bot. Each is a setting in `.env.example`.
+
+- **Notifications are paced per chat** (`TELEGRAM_CHAT_INTERVAL`, default 1.05 s): each chat has its own queue, and producers never wait on Telegram. Cards that queue up behind one another go out as one message, every card keeping its own buttons; a merge stops before Telegram's length or button limits, so nothing is cut. A signal card that grows while queued goes out once, already updated; one that went out merged with other news is updated by a new card. Past `TELEGRAM_MAX_QUEUED` (400) cards waiting for one chat, the oldest is dropped. `0` turns the queue off and sends every card at once. Command replies and button screens are never queued.
+- **Home is a picture** (`CARDS`, default on): the result in your mode and three counts, drawn in-process with the DejaVu fonts in `assets/fonts`; the details are in the caption. If a picture cannot be drawn or sent, the text home is shown.
+- **A question asked by a button expires** after `PROMPT_TTL_SECONDS` (300; 0 never): its screen comes back marked as timed out, and a later message is read as an ordinary one.
+- **Short notices remove themselves** (usage lines, "Closing #3", "Walking the trail…", errors): at your next button or message, or after `EPHEMERAL_TTL_SECONDS` (120; 0 leaves them until then).
 
 Entities and evidence are one shared graph for everyone in the bot. Follows, sizes, modes and trading wallets belong to each user. Private chats only; admins come from `ADMIN_IDS`, everyone else needs an invite code.
 
@@ -116,7 +126,7 @@ src/
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   137 tests
+tests/                   156 tests
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.
