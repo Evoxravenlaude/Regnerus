@@ -518,7 +518,8 @@ async fn the_copy_button_and_close_are_the_users_own_call_and_a_second_tap_does_
     let mine = positions(&h, ADMIN).await;
     assert_eq!((mine.len(), mine[0].status, mine[0].mode), (1, PositionStatus::Open, PositionMode::Paper));
     assert_eq!(h.tg.sent_to(ADMIN).iter().filter(|t| t.contains("Copied (paper)")).count(), 1, "the second tap opened nothing");
-    assert!(h.say(ADMIN, "/positions").await[0].contains(&format!("<code>/close {}</code>", mine[0].id)));
+    assert!(h.say(ADMIN, "/positions").await[0].contains(&format!("<b>#{}</b>", mine[0].id)));
+    assert!(h.tg.last_buttons(ADMIN).contains(&(format!("Close #{}", mine[0].id), format!("z:{}", mine[0].id))), "each open copy has its own Close button");
 
     // Closing: only the owner can, and only once.
     assert!(h.say(FRIEND, &format!("/close {}", mine[0].id)).await[0].contains("no position with that number"));

@@ -25,7 +25,10 @@ async fn a_stranger_gets_the_private_notice_and_nothing_else() {
 #[tokio::test(start_paused = true)]
 async fn an_admin_gets_help_with_the_admin_section_and_others_without() {
     let h = harness();
-    let help = h.say(ADMIN, "/start").await.remove(0);
+    let home = h.say(ADMIN, "/start").await.remove(0);
+    assert!(home.contains("Regnerus") && home.contains("/track"), "{home}");
+    assert!(h.tg.last_buttons(ADMIN).iter().any(|(_, data)| data == "m:admin"), "the home screen gives an admin the Admin button");
+    let help = h.say(ADMIN, "/help").await.remove(0);
     assert!(help.contains("/track") && help.contains("<b>Admin</b>") && help.contains("/link"));
     assert!(h.store.account(ADMIN).await.unwrap().unwrap().is_admin);
     assert_eq!(h.store.account(ADMIN).await.unwrap().unwrap().name, "@u1");
@@ -39,7 +42,7 @@ async fn an_admin_gets_help_with_the_admin_section_and_others_without() {
 async fn an_invite_code_admits_exactly_as_many_people_as_it_says() {
     let h = harness();
     let reply = h.say(ADMIN, "/code").await.remove(0);
-    let code = reply.split("/start ").nth(1).unwrap().trim_end_matches("</code>").to_string();
+    let code = reply.split("/start ").nth(1).unwrap().split("</code>").next().unwrap().to_string();
     assert_eq!(code.len(), 10, "{reply}");
     assert!(reply.contains("good once"));
 
@@ -70,7 +73,7 @@ async fn pasting_an_address_creates_an_entity_with_a_root_wallet() {
     assert_eq!((evidence.len(), evidence[0].kind.as_str(), evidence[0].details.clone()), (1, "root", json!({ "by": ADMIN })));
     assert_eq!(h.store.follows_of_account(ADMIN).await.unwrap()[0].mode, FollowMode::Cards);
     assert!(h.rpc.calls.lock().iter().any(|c| c.starts_with(&format!("sigs:{WALLET}"))), "its history is read in the background");
-    assert_eq!(h.tg.last_buttons(ADMIN), vec![("Mute".to_string(), "f:1:off".to_string()), ("Auto-copy".to_string(), "f:1:auto".to_string()), ("Refresh".to_string(), "r:1".to_string())]);
+    assert_eq!(&h.tg.last_buttons(ADMIN)[..3], &[("Mute".to_string(), "f:1:off".to_string()), ("Auto-copy".to_string(), "f:1:auto".to_string()), ("Refresh".to_string(), "r:1".to_string())]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -246,7 +249,9 @@ async fn entities_lists_each_with_wallet_count_and_follow_state() {
     let list = h.say(ADMIN, "/entities").await.remove(0);
     assert!(list.contains("<b>E#1 whale</b> · 2 wallets · following"), "{list}");
     assert!(list.contains("<b>E#2 cabal</b> · 1 wallet · muted"), "{list}");
-    assert_eq!(h.tg.last_buttons(ADMIN), vec![("E#1".to_string(), "e:1".to_string()), ("E#2".to_string(), "e:2".to_string())]);
+    let buttons = h.tg.last_buttons(ADMIN);
+    assert_eq!(&buttons[..2], &[("🔔 E#1 whale · 2w".to_string(), "e:1".to_string()), ("🔕 E#2 cabal · 1w".to_string(), "e:2".to_string())]);
+    assert!(buttons.contains(&("🔎 Find".to_string(), "p:find".to_string())));
 }
 
 #[tokio::test(start_paused = true)]
@@ -294,9 +299,9 @@ async fn the_wallet_case_file_shows_evidence_trades_and_labelled_transfers() {
     let card = h.say(ADMIN, &format!("/wallet {WALLET}")).await.remove(0);
     for part in [
         &format!("<code>{WALLET}</code>") as &str,
-        "linked of <b>E#1 whale</b> by root · score 100",
+        "Linked to <b>E#1 whale</b> by root · score <b>100</b>",
         "<b>Evidence</b>",
-        "+100 root · manual · admin",
+        "the wallet this entity was started from <b>+100</b> · manual · admin",
         "<b>Recent trades</b>",
         "0.101 SOL → 3.5M",
         "<b>Recent transfers</b>",
@@ -305,7 +310,10 @@ async fn the_wallet_case_file_shows_evidence_trades_and_labelled_transfers() {
     ] {
         assert!(card.contains(part), "missing {part:?} in:\n{card}");
     }
-    assert_eq!(h.tg.last_buttons(ADMIN), vec![("E#1".to_string(), "e:1".to_string())]);
+    assert_eq!(
+        h.tg.last_buttons(ADMIN),
+        vec![("E#1".to_string(), "e:1".to_string()), ("Trail".to_string(), format!("t:{WALLET}")), ("Solscan".to_string(), format!("https://solscan.io/account/{WALLET}"))]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -338,7 +346,7 @@ async fn health_and_budget_report_real_numbers_and_never_the_rpc_key() {
     assert!(!health.contains("/key"), "the RPC URL's path holds the API key");
 
     let budget = h.say(ADMIN, "/budget").await.remove(0);
-    for part in ["12 of 1000000 credits", "• forensics: 12 of 300000", "• copy: 0", "Rate: 60000 of 60000 requests a minute"] {
+    for part in ["12 of 1,000,000 credits", "• forensics: 12 of 300,000", "• copy: 0", "Rate: 60,000 of 60,000 requests a minute"] {
         assert!(budget.contains(part), "missing {part:?} in:\n{budget}");
     }
     let users = h.say(ADMIN, "/users").await.remove(0);
@@ -427,4 +435,203 @@ fn settings_have_safe_defaults_and_say_what_is_missing() {
     assert_eq!(set.commitment, Commitment::Confirmed);
     assert_eq!(set.backfill_interval_s, 30, "never more often than every 30 s");
     assert_eq!(set.forensics_share, 1.0, "clamped");
+}
+
+// ---- the menu and tap controls ----
+
+/// The buttons on the last edited message: `(text, callback data or url)`.
+fn last_edit_buttons(h: &Harness) -> Vec<(String, String)> {
+    let calls = h.tg.calls.lock();
+    let Some((_, last)) = calls.iter().rev().find(|(method, _)| method == "editMessageText") else { return Vec::new() };
+    last["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|row| row.as_array().cloned().unwrap_or_default())
+        .map(|b| (b["text"].as_str().unwrap_or("").to_string(), b["callback_data"].as_str().or(b["url"].as_str()).unwrap_or("").to_string()))
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_home_screen_opens_every_screen_in_place_and_comes_back() {
+    let h = harness();
+    h.say(ADMIN, &format!("/track {WALLET} whale")).await;
+    let home = h.say(ADMIN, "/start").await.remove(0);
+    for part in ["Regnerus", "├ Mode: <b>📄 Paper</b>", "├ Following: <b>1</b> of 1 · on auto <b>0</b>", "└ Candidates: <b>0</b>", "🕒 Updated <code>"] {
+        assert!(home.contains(part), "missing {part:?} in:\n{home}");
+    }
+    let buttons = h.tg.last_buttons(ADMIN);
+    assert!(buttons.contains(&("📋 Entities (1)".to_string(), "m:entities".to_string())), "counts ride on the labels: {buttons:?}");
+    assert!(buttons.contains(&("⚙️ Copy · Paper".to_string(), "m:settings".to_string())), "{buttons:?}");
+    for screen in ["m:candidates", "m:positions", "m:pnl", "m:wallets", "m:tools", "m:status", "m:pause", "m:admin", "m:home", "m:close"] {
+        assert!(buttons.iter().any(|(_, data)| data == screen), "no {screen} on the home screen: {buttons:?}");
+    }
+    let close = h.tg.calls.lock().iter().rev().find(|(m, _)| m == "sendMessage").unwrap().1["reply_markup"]["inline_keyboard"].as_array().unwrap().last().unwrap()[1].clone();
+    assert_eq!((close["text"].as_str(), close["style"].as_str()), (Some("✖️ Close"), Some("danger")), "Close is red, as in mntin");
+
+    // A screen replaces the home card, with « Back and a redraw.
+    h.tg.clear();
+    h.press(ADMIN, "m:entities", 7).await;
+    let edits = h.tg.edits();
+    assert_eq!((edits.len(), edits[0].1, h.tg.sent().len()), (1, 7, 0));
+    assert!(edits[0].2.contains("<b>E#1 whale</b> · 1 wallet · following"), "{}", edits[0].2);
+    let nav = last_edit_buttons(&h);
+    assert!(nav.contains(&("« Back".to_string(), "m:home".to_string())) && nav.contains(&("🔄 Refresh".to_string(), "m:entities".to_string())), "{nav:?}");
+
+    // Screens under Status go back to Status, not home.
+    h.tg.clear();
+    h.press(ADMIN, "m:status", 7).await;
+    assert!(h.tg.edits()[0].2.contains("Health"));
+    assert!(last_edit_buttons(&h).contains(&("⛽ Budget".to_string(), "m:budget".to_string())));
+    h.press(ADMIN, "m:budget", 7).await;
+    assert!(last_edit_buttons(&h).contains(&("« Back".to_string(), "m:status".to_string())));
+
+    // An action is not offered a redraw that would run it twice.
+    h.tg.clear();
+    h.press(ADMIN, "m:code", 7).await;
+    assert!(h.tg.edits()[0].2.contains("Invite code"));
+    assert_eq!(last_edit_buttons(&h), vec![("« Back".to_string(), "m:admin".to_string())]);
+
+    // Pause from home: the account is paused and home says so.
+    h.tg.clear();
+    h.press(ADMIN, "m:pause", 7).await;
+    assert!(h.store.account(ADMIN).await.unwrap().unwrap().paused);
+    assert!(h.tg.toasts()[0].starts_with("Paused"), "{:?}", h.tg.toasts());
+    assert!(h.tg.edits()[0].2.contains("⏸ Paused"));
+    assert!(last_edit_buttons(&h).contains(&("▶️ Resume".to_string(), "m:resume".to_string())));
+    h.press(ADMIN, "m:resume", 7).await;
+    assert!(!h.store.account(ADMIN).await.unwrap().unwrap().paused);
+
+    // Close removes the home card.
+    h.tg.clear();
+    h.press(ADMIN, "m:close", 7).await;
+    assert_eq!(h.tg.calls.lock().iter().filter(|(m, p)| m == "deleteMessage" && p["message_id"] == 7).count(), 1);
+
+    // Menu buttons are commands, so admin screens stay admin-only.
+    h.store.upsert_account(FRIEND, "friend", false, 0).await.unwrap();
+    h.say(FRIEND, "/start").await;
+    assert!(!h.tg.last_buttons(FRIEND).iter().any(|(_, data)| data == "m:admin"), "no Admin for a friend");
+    h.tg.clear();
+    h.press(FRIEND, "m:users", 8).await;
+    assert!(h.tg.edits()[0].2.contains("for admins"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_setting_is_a_button_that_asks_for_any_value() {
+    let h = harness();
+    h.say(ADMIN, "/settings").await;
+    let buttons = h.tg.last_buttons(ADMIN);
+    for (label, data) in [("✅ 📄 Paper", "s:live:off"), ("💰 Size: 0.05 SOL", "p:size"), ("🎯 TP: 100%", "p:tp"), ("🛑 SL: 30%", "p:sl"), ("💧 Slippage: auto", "p:slippage")] {
+        assert!(buttons.contains(&(label.to_string(), data.to_string())), "no {label}: {buttons:?}");
+    }
+
+    // Tap: the card becomes the question, with the value now and a Cancel.
+    h.tg.clear();
+    h.press(ADMIN, "p:size", 5).await;
+    let asked = h.tg.edits().remove(0);
+    assert!(asked.1 == 5 && asked.2.contains("Size per copy") && asked.2.contains("Now: <b>0.05 SOL</b>"), "{asked:?}");
+    assert_eq!(last_edit_buttons(&h), vec![("✖ Cancel".to_string(), "m:settings".to_string())]);
+
+    // Any value /set takes, not a preset: the card comes back saved, the typed message goes.
+    h.tg.clear();
+    let replies = h.say(ADMIN, "0.137").await;
+    assert!(replies.is_empty(), "the answer edits the card; nothing new is sent");
+    assert_eq!(h.app.trade_settings(ADMIN).await.size_lamports, 137_000_000);
+    let saved = h.tg.edits().remove(0);
+    assert!(saved.1 == 5 && saved.2.starts_with("✅ Saved.") && saved.2.contains("Size per copy: 0.137 SOL"), "{saved:?}");
+    assert!(last_edit_buttons(&h).contains(&("💰 Size: 0.137 SOL".to_string(), "p:size".to_string())));
+    assert_eq!(h.tg.calls.lock().iter().filter(|(m, _)| m == "deleteMessage").count(), 1);
+
+    // A value /set refuses asks again and changes nothing.
+    h.press(ADMIN, "p:sl", 5).await;
+    h.tg.clear();
+    h.say(ADMIN, "400").await;
+    assert!(h.tg.edits()[0].2.contains("<code>400</code> was not taken"), "{:?}", h.tg.edits());
+    assert_eq!(h.app.trade_settings(ADMIN).await.sl_pct, Some(30));
+    h.say(ADMIN, "off").await;
+    assert_eq!(h.app.trade_settings(ADMIN).await.sl_pct, None);
+
+    // Toggles flip on the tap.
+    h.press(ADMIN, "s:consensus:on", 5).await;
+    assert!(h.app.trade_settings(ADMIN).await.require_consensus);
+    h.tg.clear();
+    h.press(ADMIN, "s:live:on", 5).await;
+    assert!(h.app.trade_settings(ADMIN).await.live);
+    assert!(h.tg.toasts()[0].contains("server's live switch is off"), "{:?}", h.tg.toasts());
+
+    // A command while a question waits is a command; Cancel drops the question.
+    h.press(ADMIN, "p:tp", 5).await;
+    assert!(h.say(ADMIN, "/health").await[0].contains("Health"));
+    assert!(h.say(ADMIN, "gm").await[0].contains("Paste a Solana wallet"), "the question is gone");
+    h.press(ADMIN, "p:tp", 5).await;
+    h.press(ADMIN, "m:settings", 5).await;
+    assert!(h.say(ADMIN, "gm").await[0].contains("Paste a Solana wallet"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn tools_track_find_and_page_without_typing_commands() {
+    let h = harness();
+    h.press(ADMIN, "m:tools", 9).await;
+    assert!(last_edit_buttons(&h).contains(&("➕ Track a wallet".to_string(), "p:track".to_string())));
+    h.press(ADMIN, "p:track", 9).await;
+    h.say(ADMIN, &format!("{WALLET} whale")).await;
+    assert!(h.tg.edits().last().unwrap().2.contains("Tracking started"));
+    assert_eq!(h.store.entity(1).await.unwrap().unwrap().label, "whale");
+
+    h.press(ADMIN, "p:find", 9).await;
+    h.say(ADMIN, "WHA").await;
+    let found = h.tg.edits().last().unwrap().2.clone();
+    assert!(found.contains("Entities found · WHA") && found.contains("E#1 whale"), "{found}");
+    h.press(ADMIN, "p:find", 9).await;
+    h.say(ADMIN, WALLET).await;
+    assert!(h.tg.edits().last().unwrap().2.contains("E#1 whale"), "a wallet finds its entity");
+    h.press(ADMIN, "p:find", 9).await;
+    h.say(ADMIN, "nobody").await;
+    assert!(h.tg.edits().last().unwrap().2.contains("Nothing matches"));
+
+    // Twelve entities: ten on the first page, then Next.
+    for i in 0..11u8 {
+        h.say(ADMIN, &format!("/track {} t{i}", addr(10 + i))).await;
+    }
+    let first = h.say(ADMIN, "/entities").await.remove(0);
+    assert!(first.contains("Entities (12)") && first.contains("E#10 t8") && !first.contains("E#11 t9"), "{first}");
+    let buttons = h.tg.last_buttons(ADMIN);
+    assert!(buttons.contains(&("1/2".to_string(), "m:entities 1".to_string())) && buttons.contains(&("Next ➡️".to_string(), "m:entities 2".to_string())), "{buttons:?}");
+    h.press(ADMIN, "m:entities 2", 9).await;
+    let second = h.tg.edits().last().unwrap().2.clone();
+    assert!(second.contains("E#11 t9") && second.contains("E#12 t10") && !second.contains("E#1 whale"), "{second}");
+    assert!(last_edit_buttons(&h).contains(&("⬅️ Prev".to_string(), "m:entities 1".to_string())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn track_and_trail_buttons_run_the_commands() {
+    let h = harness();
+    h.say(ADMIN, &format!("/wallet {WALLET}")).await;
+    assert!(h.tg.last_buttons(ADMIN).contains(&("Track".to_string(), format!("a:{WALLET}"))));
+    h.press(ADMIN, &format!("a:{WALLET}"), 3).await;
+    assert!(h.tg.last_to(ADMIN).contains("Tracking started"));
+    assert_eq!(h.store.wallet(WALLET).await.unwrap().unwrap().entity_id, Some(1));
+    h.press(ADMIN, &format!("t:{WALLET}"), 3).await;
+    assert!(h.tg.last_to(ADMIN).contains("Walking the trail"));
+    assert_eq!(h.store.job_counts().await.unwrap().0, 2, "its trace back, then the walk");
+}
+
+#[test]
+fn a_long_card_cut_inside_a_folded_list_still_closes_the_quote() {
+    use regnerus::bot::telegram::fit;
+    let mut text = String::from("<b>head</b>\n<blockquote expandable>first");
+    for i in 0..400 {
+        text.push_str(&format!("\n• row {i} with enough words to make the card long"));
+    }
+    text.push_str("</blockquote>");
+    let cut = fit(&text);
+    assert!(cut.chars().count() <= 4_096);
+    assert_eq!(cut.matches("<blockquote").count(), cut.matches("</blockquote>").count(), "{cut}");
+}
+
+#[test]
+fn a_toast_is_plain_text_under_the_limit() {
+    use regnerus::bot::cards::toast_of;
+    assert_eq!(toast_of("⛔ <b>Stopped.</b> a &amp; b\n<i>c</i>"), "⛔ Stopped. a & b c");
+    assert!(toast_of(&"word ".repeat(100)).chars().count() <= 190);
 }

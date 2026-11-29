@@ -201,6 +201,20 @@ impl TelegramCall for FakeTelegram {
             _ => TgReply::ok(json!({})),
         }
     }
+
+    /// A picture upload, recorded with its form fields and the size of the file.
+    async fn upload(&self, method: &str, fields: Value, file_field: &str, bytes: Vec<u8>) -> TgReply {
+        let mut fields = fields;
+        fields["_file"] = json!({ "field": file_field, "bytes": bytes.len(), "png": bytes.starts_with(b"\x89PNG") });
+        self.calls.lock().push((method.to_string(), fields.clone()));
+        if fields.get("chat_id").and_then(Value::as_i64).is_some_and(|chat| self.blocked.lock().contains(&chat)) {
+            return TgReply::failed("Forbidden: bot was blocked by the user");
+        }
+        match method {
+            "sendPhoto" => TgReply::ok(json!({ "message_id": self.next_id.fetch_add(1, Ordering::Relaxed) + 1 })),
+            _ => TgReply::ok(json!({})),
+        }
+    }
 }
 
 pub struct Harness {
@@ -247,8 +261,20 @@ pub fn message(user: i64, text: &str) -> Value {
 }
 
 pub fn harness_with(extra: &[(&str, &str)]) -> Harness {
-    let mut env: HashMap<String, String> =
-        [("ADMIN_IDS", "1"), ("SOLANA_RPC_URL", "https://rpc.example/key"), ("TELEGRAM_BOT_TOKEN", "t")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let mut env: HashMap<String, String> = [
+        ("ADMIN_IDS", "1"),
+        ("SOLANA_RPC_URL", "https://rpc.example/key"),
+        ("TELEGRAM_BOT_TOKEN", "t"),
+        // Tests read replies as they happen: no pacing queue, text screens, no timers.
+        // The tests of those features turn them on.
+        ("TELEGRAM_CHAT_INTERVAL", "0"),
+        ("CARDS", "off"),
+        ("PROMPT_TTL_SECONDS", "0"),
+        ("EPHEMERAL_TTL_SECONDS", "0"),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
     for (k, v) in extra {
         env.insert(k.to_string(), v.to_string());
     }
