@@ -13,7 +13,7 @@ use super::sign::{Keypair, decode_base64, encode_base64, sign_transaction, vet_s
 use super::venue::{OrderRequest, SwapVenue, VenueError};
 use crate::app::App;
 use crate::bot::cards;
-use crate::bot::telegram::{Card, send};
+use crate::bot::telegram::Card;
 use crate::chain::solana::query::{accounts, balance, mint_facts, token_balance};
 use crate::chain::solana::tx::WSOL_MINT;
 use crate::model::*;
@@ -64,7 +64,7 @@ impl App {
 
     async fn tell(&self, account: AccountId, text: String) {
         if account != SHADOW_ACCOUNT {
-            send(self.tg.as_ref(), account, &Card::text(text)).await;
+            self.notifier.notify(account, &Card::text(text)).await;
         }
     }
 
@@ -217,7 +217,7 @@ impl App {
             log::error!("could not save position {}: {error}", position.id);
         }
         if account != SHADOW_ACCOUNT {
-            send(self.tg.as_ref(), account, &cards::copy_card(&position)).await;
+            self.notifier.notify(account, &cards::copy_card(&position)).await;
         }
         log::info!("{} copy {} for {account}: {} ({})", mode, position.id, position.status, position.note);
         Some(position)
@@ -352,7 +352,7 @@ impl App {
             log::error!("could not save position {}: {error}", position.id);
         }
         if position.account != SHADOW_ACCOUNT {
-            send(self.tg.as_ref(), position.account, &cards::exit_card(&position, reason)).await;
+            self.notifier.notify(position.account, &cards::exit_card(&position, reason)).await;
         }
     }
 
@@ -463,7 +463,7 @@ impl App {
             }
         }
         if self.store.update_position(position).await.is_ok() && position.account != SHADOW_ACCOUNT {
-            send(self.tg.as_ref(), position.account, &cards::copy_card(position)).await;
+            self.notifier.notify(position.account, &cards::copy_card(position)).await;
         }
     }
 
@@ -489,12 +489,21 @@ impl App {
                 self.store.set_entity_flags(entity.id, Some(true), None).await?;
                 self.notify_followers(
                     entity.id,
-                    &Card::text(format!("<b>{}</b> is now copyable: its paper copies pass every check. Followers on auto will copy its next buy.", crate::util::esc(&entity.tag()))),
+                    &Card {
+                        ephemeral: false,
+                        text: format!("✅ <b>{}</b> is now copyable\nIts paper copies pass every check. Followers on auto will copy its next buy.", crate::util::esc(&entity.tag())),
+                        keyboard: vec![vec![crate::bot::telegram::Button::callback(format!("E#{}", entity.id), format!("e:{}", entity.id))]],
+                    },
                 )
                 .await;
             } else if !failures.is_empty() && entity.copyable && fails >= 2 {
                 self.store.set_entity_flags(entity.id, Some(false), None).await?;
-                self.notify_followers(entity.id, &Card::text(format!("<b>{}</b> is no longer copyable: {}.", crate::util::esc(&entity.tag()), failures.join("; ")))).await;
+                let card = Card {
+                    ephemeral: false,
+                    text: format!("⏸ <b>{}</b> is no longer copyable: {}.", crate::util::esc(&entity.tag()), crate::util::esc(&failures.join("; "))),
+                    keyboard: vec![vec![crate::bot::telegram::Button::callback(format!("E#{}", entity.id), format!("e:{}", entity.id))]],
+                };
+                self.notify_followers(entity.id, &card).await;
             }
         }
         Ok(())

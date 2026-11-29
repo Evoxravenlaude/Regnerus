@@ -10,7 +10,6 @@ use serde_json::{Value, json};
 use super::{JobEnd, JobResult, Sample};
 use crate::app::App;
 use crate::bot::cards;
-use crate::bot::telegram::send;
 use crate::identity::Unique;
 use crate::identity::score::kind;
 use crate::model::*;
@@ -181,7 +180,7 @@ impl App {
             }
         }
         if let Some(chat) = job.payload.get("chat").and_then(Value::as_i64) {
-            send(self.tg.as_ref(), chat, &cards::walk_card(&report, entity, tagged)).await;
+            self.notifier.notify(chat, &cards::walk_card(&report, entity, tagged)).await;
         }
         self.store.put_doc("walk", target, &json!({ "at": self.now(), "visited": report.visited, "credits": report.credits, "deposits": report.deposits.iter().map(|d| json!({ "address": d.address, "exchange": d.exchange, "hops": d.hops, "senders": d.senders.len() })).collect::<Vec<_>>() }), self.now()).await?;
         Ok(JobEnd::Done)

@@ -97,7 +97,7 @@ impl App {
         if let Some(chat) = job.payload.get("chat").and_then(Value::as_i64) {
             let card =
                 if report.holders.is_empty() { crate::bot::telegram::Card::text("The node listed no holders for that address. Is it a token mint?") } else { crate::bot::cards::map_card(&report) };
-            crate::bot::telegram::send(self.tg.as_ref(), chat, &card).await;
+            self.notifier.notify(chat, &card).await;
         }
         Ok(crate::trail::JobEnd::Done)
     }

@@ -11,7 +11,6 @@ use std::time::Duration;
 
 use crate::app::App;
 use crate::bot::cards::signal_card;
-use crate::bot::telegram::{edit, send};
 use crate::chain::solana::stream::StreamMsg;
 use crate::chain::solana::tx::{Classified, ParsedTx, classify, fingerprint};
 use crate::model::*;
@@ -216,9 +215,7 @@ impl App {
                 }
                 self.store.update_signal(&signal).await?;
                 let card = self.card_for(signal_card(&entity, &signal, &trade), &signal);
-                for (account, message_id) in self.store.signal_messages(signal.id).await? {
-                    edit(self.tg.as_ref(), account, message_id, &card).await;
-                }
+                self.update_signal_cards(signal.id, &card).await?;
                 drop(_held);
                 if let Err(error) = self.trader_on_trade(&entity, wallet, &signal, &trade, false).await {
                     log::warn!("trader on {} failed: {error}", trade.signature);
@@ -252,10 +249,8 @@ impl App {
                     if paused {
                         continue;
                     }
-                    if let Some(message_id) = send(self.tg.as_ref(), follow.account, &card).await {
-                        Health::bump(&self.health.cards);
-                        self.store.set_signal_message(signal.id, follow.account, message_id).await?;
-                    }
+                    let handle = self.notifier.notify(follow.account, &card).await;
+                    self.track_signal_card(signal.id, follow.account, handle).await;
                 }
                 drop(_held);
                 // The first trade of a signal is what a copy acts on.
@@ -265,6 +260,78 @@ impl App {
             }
         }
         Ok(true)
+    }
+
+    /// Records where a signal card went once it is delivered: its message id
+    /// for later edits, or, when it went out merged with other cards, that
+    /// its updates must be new cards. Never waits for a queued card.
+    async fn track_signal_card(self: &Arc<Self>, signal: i64, account: i64, handle: crate::bot::notify::Handle) {
+        if handle.delivered() {
+            self.settle_signal_card(signal, account, &handle).await;
+            return;
+        }
+        self.pending_cards.lock().insert((signal, account), handle.clone());
+        let app = self.clone();
+        tokio::spawn(async move {
+            handle.wait().await;
+            app.settle_signal_card(signal, account, &handle).await;
+            app.pending_cards.lock().remove(&(signal, account));
+        });
+    }
+
+    async fn settle_signal_card(&self, signal: i64, account: i64, handle: &crate::bot::notify::Handle) {
+        let Some(message_id) = handle.message_id().filter(|_| !handle.failed()) else { return };
+        Health::bump(&self.health.cards);
+        if handle.merged() {
+            let mut merged = self.merged_cards.lock();
+            merged.entry(signal).or_default().push(account);
+            // Bounded: the oldest signals' merged cards are forgotten first.
+            while merged.len() > 5_000 {
+                merged.pop_first();
+            }
+            return;
+        }
+        if let Err(error) = self.store.set_signal_message(signal, account, message_id).await {
+            log::warn!("signal {signal}: could not store card {message_id} for {account}: {error}");
+        }
+    }
+
+    /// A signal grew: every follower's card shows the new totals. A card still
+    /// queued is updated where it waits; one already in the chat is edited;
+    /// one that went out merged with other cards gets a new card instead.
+    async fn update_signal_cards(self: &Arc<Self>, signal: i64, card: &crate::bot::telegram::Card) -> StoreResult<()> {
+        let pending: Vec<(i64, crate::bot::notify::Handle)> = self.pending_cards.lock().iter().filter(|((s, _), _)| *s == signal).map(|((_, a), h)| (*a, h.clone())).collect();
+        let mut done: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        for (account, handle) in pending {
+            done.insert(account);
+            if handle.replace(card) {
+                continue;
+            }
+            // It left between the look and the replace: redraw once it is settled.
+            let (app, card) = (self.clone(), card.clone());
+            tokio::spawn(async move {
+                let Some(message_id) = handle.wait().await else { return };
+                if handle.merged() {
+                    let fresh = app.notifier.notify(account, &card).await;
+                    app.track_signal_card(signal, account, fresh).await;
+                } else {
+                    app.notifier.edit(account, message_id, &card).await;
+                }
+            });
+        }
+        for (account, message_id) in self.store.signal_messages(signal).await? {
+            if done.insert(account) {
+                self.notifier.edit(account, message_id, card).await;
+            }
+        }
+        let merged = self.merged_cards.lock().remove(&signal).unwrap_or_default();
+        for account in merged {
+            if done.insert(account) {
+                let fresh = self.notifier.notify(account, card).await;
+                self.track_signal_card(signal, account, fresh).await;
+            }
+        }
+        Ok(())
     }
 
     /// A buy card gets a Copy button once there is somewhere to send a copy.

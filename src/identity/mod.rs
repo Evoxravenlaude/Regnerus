@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::app::App;
 use crate::bot::cards;
-use crate::bot::telegram::{Card, send};
+use crate::bot::telegram::Card;
 use crate::model::*;
 use crate::store::StoreResult;
 use score::{GREY_FROM, LINK_AT, Verdict, Weights, family_of, judge, kind};
@@ -68,7 +68,7 @@ impl App {
     pub async fn notify_followers(&self, entity: EntityId, card: &Card) {
         let Ok(followers) = self.followers(entity).await else { return };
         for (account, _) in followers {
-            send(self.tg.as_ref(), account.id, card).await;
+            self.notifier.notify(account.id, card).await;
         }
     }
 
@@ -203,10 +203,19 @@ impl App {
             return;
         }
         let _ = self.store.put_doc("mergehint", &key, &json!({ "wallet": address }), self.now()).await;
-        let text =
-            format!("Wallet <code>{address}</code> is linked to E#{a} and now has linking evidence for E#{b}. They may be one trader.\n<code>/merge {} {}</code> joins them.", a.max(b), a.min(b));
+        let (from, into) = (a.max(b), a.min(b));
+        let card = Card {
+            ephemeral: false,
+            text: format!(
+                "🔀 <b>Possible duplicate</b>\nWallet <code>{address}</code> is linked to E#{a} and now has linking evidence for E#{b}. They may be one trader.\n<i><code>/merge {from} {into}</code> joins them.</i>"
+            ),
+            keyboard: vec![
+                vec![crate::bot::telegram::Button::callback(format!("Merge E#{from} into E#{into}"), format!("g:{from}:{into}"))],
+                vec![crate::bot::telegram::Button::callback(format!("E#{a}"), format!("e:{a}")), crate::bot::telegram::Button::callback(format!("E#{b}"), format!("e:{b}"))],
+            ],
+        };
         for admin in &self.settings.admin_ids {
-            send(self.tg.as_ref(), *admin, &Card::text(text.clone())).await;
+            self.notifier.notify(*admin, &card).await;
         }
     }
 

@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 
 use crate::app::App;
 use crate::bot::cards;
-use crate::bot::telegram::send;
 use crate::model::*;
 use crate::store::StoreResult;
 
@@ -137,7 +136,7 @@ impl App {
                     names.push((entity, *wallets));
                 }
             }
-            send(self.tg.as_ref(), account.id, &cards::consensus_card(&signal.mint, &names, seen.independent, settings.window_min)).await;
+            self.notifier.notify(account.id, &cards::consensus_card(&signal.mint, &names, seen.independent, settings.window_min)).await;
         }
         Ok(())
     }
