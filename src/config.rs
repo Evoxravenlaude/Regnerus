@@ -64,6 +64,20 @@ pub struct Settings {
     pub log_level: String,
     /// Log Telegram messages instead of sending them.
     pub dry_run: bool,
+    /// Seconds between messages to one chat; 0 sends every notification at
+    /// once, unqueued. `TELEGRAM_CHAT_INTERVAL`, default 1.05.
+    pub chat_interval_s: f64,
+    /// How many queued notifications may go out as one message.
+    pub max_merge: usize,
+    /// Past this many queued for one chat, the oldest is dropped.
+    pub max_queued: usize,
+    /// Draw the home screen as a picture. `CARDS=off` keeps it text.
+    pub cards: bool,
+    /// A question asked by a button is dropped after this long; 0 never.
+    pub prompt_ttl_s: u64,
+    /// A disposable notice deletes itself after this long; 0 leaves it until
+    /// the next button or message.
+    pub ephemeral_ttl_s: u64,
 
     // ---- trail ----
     /// The volume filter: SOL sent out below this is not followed.
@@ -166,6 +180,12 @@ impl Settings {
                 if level.is_empty() { "INFO".to_string() } else { level }
             },
             dry_run: truthy("DRY_RUN"),
+            chat_interval_s: number("TELEGRAM_CHAT_INTERVAL", 1.05),
+            max_merge: (number("TELEGRAM_MAX_MERGE", 40.0) as usize).max(1),
+            max_queued: (number("TELEGRAM_MAX_QUEUED", 400.0) as usize).max(1),
+            cards: !matches!(text("CARDS").to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+            prompt_ttl_s: number("PROMPT_TTL_SECONDS", 300.0) as u64,
+            ephemeral_ttl_s: number("EPHEMERAL_TTL_SECONDS", 120.0) as u64,
             exit_min_lamports: (number("EXIT_MIN_SOL", 0.5) * 1e9) as u64,
             deposit_max_senders: (number("DEPOSIT_MAX_SENDERS", 8.0) as usize).max(1),
             hop_window_s: (number("HOP_WINDOW_HOURS", 6.0) * 3_600.0) as i64,

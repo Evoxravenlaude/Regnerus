@@ -9,7 +9,7 @@ use serde_json::json;
 use tokio::sync::{Semaphore, mpsc, watch};
 
 use crate::app::App;
-use crate::bot::telegram::{Card, LONG_POLL_S, send};
+use crate::bot::telegram::{Card, LONG_POLL_S};
 use crate::chain::solana::stream::{AddressSource, StreamConfig, StreamMsg, run_stream};
 use crate::util::ago;
 
@@ -20,7 +20,7 @@ const WORKERS: usize = 16;
 
 pub async fn tell_admins(app: &App, text: &str) {
     for admin in &app.settings.admin_ids {
-        send(app.tg.as_ref(), *admin, &Card::text(text)).await;
+        app.notifier.notify(*admin, &Card::text(text)).await;
     }
 }
 
@@ -28,6 +28,7 @@ pub async fn tell_admins(app: &App, text: &str) {
 pub async fn poll_updates(app: Arc<App>, mut shutdown: watch::Receiver<bool>) {
     // A leftover webhook would make getUpdates fail.
     app.tg.call("deleteWebhook", json!({}), false).await;
+    crate::bot::telegram::set_command_menu(app.tg.as_ref(), &app.settings.admin_ids.iter().copied().collect::<Vec<_>>()).await;
     let mut offset: i64 = 0;
     loop {
         let payload = json!({ "offset": offset, "timeout": LONG_POLL_S, "allowed_updates": ["message", "callback_query"] });
@@ -102,11 +103,11 @@ pub async fn serve(app: Arc<App>, stopped: watch::Receiver<bool>) {
                         match app.stream_down_for() {
                             Some(down) if down >= DOWN_NOTICE_AFTER_S && !announced_down => {
                                 announced_down = true;
-                                tell_admins(&app, &format!("The wallet stream has been down for {}. Reconnecting; missed trades are read on reconnect.", ago(down))).await;
+                                tell_admins(&app, &format!("⚠️ The wallet stream has been down for {}. Reconnecting; missed trades are read on reconnect.", ago(down))).await;
                             }
                             None if announced_down => {
                                 announced_down = false;
-                                tell_admins(&app, "The wallet stream is back.").await;
+                                tell_admins(&app, "✅ The wallet stream is back.").await;
                             }
                             _ => {}
                         }

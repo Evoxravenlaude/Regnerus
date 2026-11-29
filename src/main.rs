@@ -178,13 +178,19 @@ async fn run(settings: Settings) -> ExitCode {
 
     tell_admins(
         &app,
-        &format!("Regnerus started, watching {}. Trading is {}. Send /help.", regnerus::util::count(watched, "address", "addresses"), if settings.is_live() { "LIVE" } else { "on paper" }),
+        &format!(
+            "🛡 <b>Regnerus started</b>, watching {}. Trading is {}. Send /start for the menu.",
+            regnerus::util::count(watched, "address", "addresses"),
+            if settings.is_live() { "LIVE" } else { "on paper" }
+        ),
     )
     .await;
     shutdown_signal().await;
     log::info!("stopping");
     let _ = stop.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(25), tasks).await;
+    // Notifications still queued go out before the process ends.
+    let _ = tokio::time::timeout(Duration::from_secs(10), app.notifier.flush()).await;
     app.flush_ledger().await;
     log::info!("stopped after {} events and {} trades", app.health.events.load(Ordering::Relaxed), app.health.trades.load(Ordering::Relaxed));
     ExitCode::SUCCESS

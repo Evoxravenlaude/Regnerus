@@ -55,6 +55,19 @@ impl Recent {
     }
 }
 
+/// A question the bot asked with a button and is waiting on: the next plain
+/// message from that user is the answer. `message_id` is the card the
+/// question replaced, which the answer redraws.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    pub key: String,
+    pub chat: i64,
+    pub message_id: i64,
+    /// Tells this question from a later one, for its expiry timer.
+    pub id: u64,
+    pub asked_at: i64,
+}
+
 pub struct App {
     pub settings: Settings,
     pub store: Arc<dyn Store>,
@@ -91,12 +104,25 @@ pub struct App {
     pub instance: String,
     /// Which entities move as one bloc, and when that was last worked out.
     pub(crate) blocs_cache: Mutex<Option<(i64, std::collections::BTreeMap<i64, i64>)>>,
+    /// Questions waiting on a typed answer, by user.
+    pub(crate) prompts: Mutex<HashMap<i64, Prompt>>,
+    pub(crate) prompt_seq: std::sync::atomic::AtomicU64,
+    /// Disposable notices still in each user's chat: `(chat, message id)`.
+    pub(crate) ephemerals: Mutex<HashMap<i64, Vec<(i64, i64)>>>,
+    /// Notifications, paced per chat.
+    pub notifier: crate::bot::notify::Notifier,
+    /// Signal cards queued and not yet delivered, by (signal, account).
+    pub(crate) pending_cards: Mutex<HashMap<(i64, i64), crate::bot::notify::Handle>>,
+    /// Signal cards that went out merged with others, by signal: their
+    /// updates are sent as new cards.
+    pub(crate) merged_cards: Mutex<std::collections::BTreeMap<i64, Vec<i64>>>,
 }
 
 impl App {
     #[allow(clippy::too_many_arguments)]
     pub fn new(settings: Settings, store: Arc<dyn Store>, rpc: Arc<dyn ChainRpc>, tg: Arc<dyn TelegramCall>, labels: Arc<LabelBook>, budget: Arc<Budget>, clock: Clock, rpc_host: String) -> Arc<App> {
         let health = Arc::new(Health::new(clock()));
+        let notifier = crate::bot::notify::Notifier::new(tg.clone(), settings.chat_interval_s, settings.max_merge, settings.max_queued);
         Arc::new(App {
             settings,
             store,
@@ -118,6 +144,12 @@ impl App {
             exit_hits: Mutex::new(HashMap::new()),
             instance: format!("{}-{}", std::process::id(), now_nanos()),
             blocs_cache: Mutex::new(None),
+            prompts: Mutex::new(HashMap::new()),
+            prompt_seq: std::sync::atomic::AtomicU64::new(0),
+            ephemerals: Mutex::new(HashMap::new()),
+            notifier,
+            pending_cards: Mutex::new(HashMap::new()),
+            merged_cards: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
