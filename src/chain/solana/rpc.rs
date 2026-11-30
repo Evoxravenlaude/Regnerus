@@ -182,10 +182,16 @@ pub fn signature_info(row: &Value) -> Option<SignatureInfo> {
     })
 }
 
+/// The newest transaction version the bot reads. Its `jsonParsed` form has the
+/// same shape as version 0 (account keys, instructions, meta).
+pub const MAX_TX_VERSION: u8 = 1;
+
 #[async_trait]
 impl ChainRpc for SolanaRpc {
     async fn get_transaction(&self, signature: &str, lane: Lane) -> Result<Option<Value>, RpcError> {
-        let params = json!([signature, { "encoding": "jsonParsed", "commitment": self.commitment.as_str(), "maxSupportedTransactionVersion": 0 }]);
+        // Version 1 transactions are live on mainnet (most pump.fun trades as of
+        // 2026-11): asking for at most 0 gets error -32015 for every one of them.
+        let params = json!([signature, { "encoding": "jsonParsed", "commitment": self.commitment.as_str(), "maxSupportedTransactionVersion": MAX_TX_VERSION }]);
         let result = self.call("getTransaction", params, lane).await?;
         Ok(if result.is_null() { None } else { Some(result) })
     }

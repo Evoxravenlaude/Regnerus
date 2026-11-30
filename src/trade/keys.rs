@@ -16,6 +16,10 @@ pub trait KeyProvider: Send + Sync {
     async fn reveal(&self, reference: &str) -> Result<String, String>;
     /// Stores a new secret. Providers that cannot keep one safely refuse.
     async fn put(&self, reference: &str, value: &str) -> Result<(), String>;
+    /// Deletes a secret for good. Providers that cannot store cannot delete.
+    async fn delete(&self, reference: &str) -> Result<(), String> {
+        Err(format!("the {} provider cannot delete {reference}; remove it by hand", self.name()))
+    }
     fn can_store(&self) -> bool;
     fn name(&self) -> &'static str;
 }
@@ -110,6 +114,22 @@ impl KeyProvider for DopplerKeys {
             .await
             .map_err(|e| format!("doppler could not be reached: {}", e.without_url()))?;
         if response.status().is_success() { Ok(()) } else { Err(format!("doppler write returned {}", response.status().as_u16())) }
+    }
+
+    async fn delete(&self, reference: &str) -> Result<(), String> {
+        if self.write_token.is_empty() {
+            return Err("DOPPLER_WRITE_TOKEN is not set, so keys cannot be deleted".to_string());
+        }
+        let response = self
+            .client
+            .delete(format!("{}/v3/configs/config/secret", self.base))
+            .query(&[("project", self.project.as_str()), ("config", self.config.as_str()), ("name", reference)])
+            .bearer_auth(&self.write_token)
+            .send()
+            .await
+            .map_err(|e| format!("doppler could not be reached: {}", e.without_url()))?;
+        // Already gone counts as deleted.
+        if response.status().is_success() || response.status().as_u16() == 404 { Ok(()) } else { Err(format!("doppler delete returned {}", response.status().as_u16())) }
     }
 
     fn can_store(&self) -> bool {

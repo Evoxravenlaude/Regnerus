@@ -679,7 +679,7 @@ async fn live_stays_on_paper_without_the_servers_switch_and_wallets_are_never_ma
     assert_eq!(positions(&h, FRIEND).await[0].mode, PositionMode::Paper);
 
     // A provider that cannot keep a key makes none.
-    assert!(h.say(FRIEND, "/wallets").await[0].contains("You have no trading wallet"));
+    assert!(h.say(FRIEND, "/wallets").await[0].contains("No trading wallet yet"));
     assert!(h.say(FRIEND, "/newwallet").await[0].contains("will not make one"));
     assert!(h.store.doc("twallet", &FRIEND.to_string()).await.unwrap().is_none());
     assert!(h.say(FRIEND, "/usewallet nope").await[0].contains("Usage"));
@@ -692,7 +692,11 @@ async fn live_stays_on_paper_without_the_servers_switch_and_wallets_are_never_ma
     let stored = storing.secrets.lock().get(&format!("REGNERUS_WALLET_{FRIEND}")).cloned().expect("stored under the account's name");
     let address = Keypair::from_secret(&stored).unwrap().address();
     assert!(made[0].contains(&address) && !made[0].contains(&stored), "{}", made[0]);
-    assert!(h.say(FRIEND, "/newwallet").await[0].contains("already have a trading wallet"));
+    // A second one is allowed; the first stays active.
+    let second = h.say(FRIEND, "/newwallet").await;
+    assert!(second[0].contains("W2") && second[0].contains("Switch makes it active"), "{}", second[0]);
+    assert!(storing.secrets.lock().contains_key(&format!("REGNERUS_WALLET_{FRIEND}_2")));
+    assert_eq!(h.app.trading_wallet(FRIEND).await.unwrap().address, address);
     h.rpc.raw.lock().insert(format!("getBalance:{address}"), json!({ "value": 1_500_000_000u64 }));
     let shown = h.say(FRIEND, "/wallets").await;
     assert!(shown[0].contains(&address) && shown[0].contains("1.5 SOL") && !shown[0].contains(&stored), "{}", shown[0]);

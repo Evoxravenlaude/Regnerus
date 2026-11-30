@@ -107,6 +107,9 @@ pub struct App {
     /// Questions waiting on a typed answer, by user.
     pub(crate) prompts: Mutex<HashMap<i64, Prompt>>,
     pub(crate) prompt_seq: std::sync::atomic::AtomicU64,
+    /// Wallets steps waiting on typed input (import, rename, withdraw,
+    /// remove), by user. See `bot::wallets`.
+    pub(crate) wallet_flows: Mutex<HashMap<i64, serde_json::Value>>,
     /// Disposable notices still in each user's chat: `(chat, message id)`.
     pub(crate) ephemerals: Mutex<HashMap<i64, Vec<(i64, i64)>>>,
     /// Notifications, paced per chat.
@@ -146,6 +149,7 @@ impl App {
             blocs_cache: Mutex::new(None),
             prompts: Mutex::new(HashMap::new()),
             prompt_seq: std::sync::atomic::AtomicU64::new(0),
+            wallet_flows: Mutex::new(HashMap::new()),
             ephemerals: Mutex::new(HashMap::new()),
             notifier,
             pending_cards: Mutex::new(HashMap::new()),

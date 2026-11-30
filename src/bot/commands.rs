@@ -15,6 +15,7 @@ use crate::app::Prompt;
 use crate::bot::cards::{self, TransferRow, WalletView};
 use crate::bot::png;
 use crate::bot::telegram::{Card, answer_callback, delete, edit, edit_photo, send, send_photo};
+use crate::bot::wallets::looks_like_secret;
 use crate::model::*;
 use crate::store::StoreResult;
 use crate::util::{esc, is_solana_address, short};
@@ -116,9 +117,18 @@ impl App {
         };
         // Last time's short notices go as the next message comes, as in mntin.
         self.clear_ephemerals(account.id).await;
+        // A pasted private key is deleted at once, and a Wallets step waiting
+        // on text takes the message before anything else.
+        if !text.starts_with('/') || looks_like_secret(text) {
+            let typed = message.get("message_id").and_then(Value::as_i64);
+            if self.wallet_input(&account, chat, typed, text).await {
+                return;
+            }
+        }
         // A command always wins over a question the bot was waiting on.
         if text.starts_with('/') {
             self.prompts.lock().remove(&account.id);
+            self.clear_flow(account.id);
         } else {
             let waiting = self.prompts.lock().get(&account.id).cloned();
             if let Some(prompt) = waiting {
@@ -409,6 +419,7 @@ impl App {
         };
         let (toast, card) = match name {
             "home" => (String::new(), self.home(account).await.ok()),
+            "wallets" => (String::new(), self.wallets_panel(account).await.ok()),
             "tools" => (String::new(), Some(cards::with_nav(cards::tools_card(), "home", None))),
             "status" => {
                 let health = self.run_command(account, "/health").await;
@@ -780,6 +791,12 @@ impl App {
         self.clear_ephemerals(account.id).await;
         let over_photo = message.and_then(|m| m.get("photo")).is_some();
         let mut png = None;
+        // Any other button leaves a Wallets step that was waiting on text.
+        if data.starts_with("wl:") {
+            self.prompts.lock().remove(&account.id);
+        } else {
+            self.clear_flow(account.id);
+        }
         let parts: Vec<&str> = data.split(':').collect();
         let (toast, card, in_place) = match parts.as_slice() {
             // `e` opens an entity as a new message; `r` redraws the card it sits on.
@@ -803,6 +820,14 @@ impl App {
                 }
                 _ => ("Unknown button.".to_string(), None, false),
             },
+            // Wallets: drawn in place; a step that asks for text answers onto this card.
+            ["wl", rest @ ..] => {
+                let (toast, card) = self.wallet_callback(&account, rest).await;
+                if let (Some(chat), Some(message_id)) = (chat, message_id) {
+                    self.place_flow(account.id, chat, message_id);
+                }
+                (toast, card, true)
+            }
             // Close on the home screen removes it.
             ["m", "close"] => {
                 if let (Some(chat), Some(message_id)) = (chat, message_id) {

@@ -301,3 +301,16 @@ fn an_app_signed_trade_is_not_self_paid_and_takes_the_app_from_the_signer() {
     assert_eq!(t.side, Side::Buy);
     assert_eq!(t.quote_amount_raw, 101_000_000, "no fee is added back for a wallet that did not pay it");
 }
+
+#[test]
+fn a_version_1_transaction_reads_like_any_other() {
+    // A real mainnet pump.fun-era transaction of version 1 (2026-11-30). Asking
+    // getTransaction for at most version 0 gets error -32015 for these.
+    let raw = fixture("pump_v1");
+    assert_eq!(raw["version"], 1);
+    let tx = parsed(&raw);
+    assert_eq!(tx.signature(), Some("U3VZBVzkqYhagVhPhxEKpAbiyfNjHgufdKy7VEvSS3wETrXKLdAqS9cfh4yJ7rajFwKs2gpXTvFAf8QZpi9XVCH"));
+    assert!(!tx.failed());
+    // It is read through to a verdict, whatever it is, without tripping on the new version.
+    let _ = regnerus::chain::solana::tx::classify(&tx, "G9PvVCC9SDb2rKmN7scaH9B5UDFKggJeAL9NZRRzsk4F");
+}

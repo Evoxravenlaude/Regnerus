@@ -6,3 +6,4 @@ pub mod more;
 pub mod notify;
 pub mod png;
 pub mod telegram;
+pub mod wallets;

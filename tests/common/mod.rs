@@ -143,7 +143,7 @@ pub struct FakeTelegram {
 }
 
 impl FakeTelegram {
-    fn of(&self, method: &str) -> Vec<Value> {
+    pub fn of(&self, method: &str) -> Vec<Value> {
         self.calls.lock().iter().filter(|(m, _)| m == method).map(|(_, p)| p.clone()).collect()
     }
 
@@ -489,6 +489,14 @@ impl KeyProvider for FakeKeys {
             return Err("this provider cannot store keys".into());
         }
         self.secrets.lock().insert(reference.to_string(), value.to_string());
+        Ok(())
+    }
+
+    async fn delete(&self, reference: &str) -> Result<(), String> {
+        if !self.can_store {
+            return Err("this provider cannot delete keys".into());
+        }
+        self.secrets.lock().remove(reference);
         Ok(())
     }
 

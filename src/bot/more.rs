@@ -8,12 +8,8 @@ use serde_json::json;
 use crate::app::App;
 use crate::bot::cards;
 use crate::bot::telegram::Card;
-use crate::chain::solana::query::balance;
 use crate::model::*;
-use crate::obs::budget::Lane;
 use crate::store::StoreResult;
-use crate::trade::keys::valid_reference;
-use crate::trade::sign::Keypair;
 use crate::util::{esc, fmt_units, is_solana_address};
 
 fn entity_id_of(text: &str) -> Option<EntityId> {
@@ -226,77 +222,16 @@ impl App {
     }
 
     async fn cmd_wallets(self: &Arc<Self>, account: &Account) -> StoreResult<Card> {
-        let provider = self.keys().map(|k| k.name()).unwrap_or("none");
-        let Some(wallet) = self.trading_wallet(account.id).await else {
-            return Ok(Card::text(format!(
-                "👛 <b>Trading wallet</b>\nYou have no trading wallet. It is only needed for live copies; paper copies need none.\n\n<code>/newwallet</code> makes one and stores its key in the secrets manager.\n<code>/usewallet NAME</code> points at a key you stored there yourself under NAME.\n<i>Keys are held by the secrets provider ({provider}), never in the database.</i>"
-            )));
-        };
-        let held = match balance(self.rpc.as_ref(), &wallet.address, Lane::Watch).await {
-            Ok(lamports) => format!("{} SOL", fmt_units(lamports, 9, 4)),
-            Err(error) => format!("balance unknown ({error})"),
-        };
-        Ok(Card {
-            ephemeral: false,
-            text: format!(
-                "👛 <b>Trading wallet</b>\n<code>{}</code>\nBalance: <b>{held}</b>\n<i>Key held by {provider} as <code>{}</code>. Fund it only with what you are willing to trade. {} SOL stays in it on buys for fees.</i>",
-                esc(&wallet.address),
-                esc(&wallet.secret_ref),
-                fmt_units(self.settings.sol_reserve_lamports, 9, 3)
-            ),
-            keyboard: vec![vec![crate::bot::telegram::Button::url("Solscan", format!("https://solscan.io/account/{}", wallet.address))]],
-        })
+        self.wallets_panel(account).await
     }
 
     async fn cmd_new_wallet(self: &Arc<Self>, account: &Account) -> StoreResult<Card> {
-        if self.trading_wallet(account.id).await.is_some() {
-            return Ok(Card::text("You already have a trading wallet (/wallets). Move its funds out before replacing it with /usewallet."));
-        }
-        let Some(keys) = self.keys() else { return Ok(Card::text("No key provider is configured.")) };
-        if !keys.can_store() {
-            return Ok(Card::text(
-                "This server's key provider cannot store a new key safely, so the bot will not make one: a key kept only in memory would be lost, with its funds, at the next restart.\nCreate a wallet yourself, put its secret key in the server's secrets under a name like <code>WALLET_ALICE</code>, then send <code>/usewallet WALLET_ALICE</code>.",
-            ));
-        }
-        let key = match Keypair::generate() {
-            Ok(key) => key,
-            Err(error) => return Ok(Card::text(format!("Could not make a key: {}.", esc(&error.to_string())))),
-        };
-        let reference = format!("REGNERUS_WALLET_{}", account.id);
-        // The key is stored first. Only when that succeeded is the address recorded and shown.
-        if let Err(error) = keys.put(&reference, &key.secret_base58()).await {
-            return Ok(Card::text(format!("The key could not be stored, so no wallet was made: {}.", esc(&error))));
-        }
-        let wallet = TradingWallet { address: key.address(), secret_ref: reference };
-        self.store.put_doc("twallet", &account.id.to_string(), &serde_json::to_value(&wallet).unwrap_or_default(), self.now()).await?;
-        Ok(Card::text(format!(
-            "👛 <b>Trading wallet made</b>\n<code>{}</code>\nIts key is in the secrets manager as <code>{}</code>; the bot never shows it. Fund the address with SOL, then <code>/live on</code>.",
-            wallet.address, wallet.secret_ref
-        )))
+        self.create_wallet(account).await
     }
 
+    /// Adds a wallet whose key the user stored in the secrets manager themselves.
     async fn cmd_use_wallet(self: &Arc<Self>, account: &Account, args: &[&str]) -> StoreResult<Card> {
-        let Some(reference) = args.first().filter(|r| valid_reference(r)) else {
-            return Ok(Card::text("Usage: <code>/usewallet NAME</code>, where NAME is the secret's name: capitals, digits and underscores."));
-        };
-        // A secret belongs to whoever registered it first.
-        for (owner, value) in self.store.docs("twallet", "", 10_000).await? {
-            if owner != account.id.to_string() && value.get("secret_ref").and_then(|v| v.as_str()) == Some(reference) {
-                return Ok(Card::text("That secret is already someone else's trading wallet."));
-            }
-        }
-        let Some(keys) = self.keys() else { return Ok(Card::text("No key provider is configured.")) };
-        let secret = match keys.reveal(reference).await {
-            Ok(secret) => secret,
-            Err(error) => return Ok(Card::text(format!("Could not read that secret: {}.", esc(&error)))),
-        };
-        let key = match Keypair::from_secret(&secret) {
-            Ok(key) => key,
-            Err(error) => return Ok(Card::text(format!("That secret is not a Solana key: {}.", esc(&error.to_string())))),
-        };
-        let wallet = TradingWallet { address: key.address(), secret_ref: reference.to_string() };
-        self.store.put_doc("twallet", &account.id.to_string(), &serde_json::to_value(&wallet).unwrap_or_default(), self.now()).await?;
-        Ok(Card::text(format!("👛 Trading wallet set to <code>{}</code>. /wallets shows its balance.", wallet.address)))
+        self.use_secret(account, args.first().copied()).await
     }
 
     async fn do_close(self: &Arc<Self>, account: &Account, id: i64) -> StoreResult<String> {

@@ -81,7 +81,7 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 | `/follow ID off`, `cards` or `auto [SOL]` | Cards only, or copy its buys, optionally at a size of its own |
 | `/settings`, `/set KEY VALUE`, `/live on` or `off` | Size, take profit, stop loss, max hold, caps, slippage, consensus; paper or live. Each setting is a button showing its value: tap it and send any value `/set` takes |
 | `/positions`, `/close ID`, `/pnl`, `/paper` | Open copies, closing one, results, and paper results by entity |
-| `/wallets`, `/newwallet`, `/usewallet NAME` | Your trading wallet |
+| `/wallets`, `/newwallet`, `/usewallet NAME` | Your trading wallets (also 👛 Wallets on the home screen) |
 | `/weights` | The calibration table |
 | `/rename`, `/retire`, `/revive`, `/pause`, `/resume`, `/health`, `/budget` | Housekeeping |
 | Admin: `/link`, `/unlink`, `/confirm`, `/merge FROM INTO`, `/split ADDRESS`, `/review ADDRESS` | Corrections to who is who |
@@ -101,10 +101,20 @@ Entities and evidence are one shared graph for everyone in the bot. Follows, siz
 
 ## Keys
 
-A trading wallet's key is held by a secrets provider and named by a reference. The database stores the reference and the address, never the key, and the bot never shows a key in chat.
+A trading wallet's key is held by a secrets provider and named by a reference. The database stores the reference and the address, never the key.
 
-- `SECRETS_PROVIDER=doppler` (recommended): `/newwallet` makes a key and stores it in Doppler when `DOPPLER_WRITE_TOKEN` is set; `/usewallet NAME` points at a secret you stored yourself.
-- `SECRETS_PROVIDER=env`: `/usewallet NAME` reads the environment variable `NAME`. `/newwallet` is refused, because a key kept only in the process would be lost with its funds at the next restart.
+Each user keeps up to 10 wallets under 👛 Wallets, one of them active; live copies trade from the active one. The buttons:
+
+- **Create** makes a key and stores it in Doppler. **Import** takes a pasted private key: the message is deleted from the chat at once and the key goes to Doppler. A key pasted when nothing asked for one is deleted too, and not used.
+- **Deposit** shows the active wallet's address and balance. **Withdraw** sends SOL from it: address, amount (or Max), then a confirmation; one signed System transfer.
+- **Switch** and **Rename**. Switching is refused while live positions are open, so their sells come from the wallet holding the tokens.
+- **Export key** sends the key in a hidden spoiler that deletes itself after 60 seconds.
+- **Remove** asks you to type `delete`, then deletes the key from Doppler, even with money still in an imported wallet (after a warning). A wallet the bot created and whose key was never exported cannot be removed while it holds SOL. A wallet added with `/usewallet` is only forgotten; your own secret stays.
+
+Providers:
+
+- `SECRETS_PROVIDER=doppler` (recommended): Create, Import and Remove need `DOPPLER_WRITE_TOKEN`; `/usewallet NAME` adds a secret you stored yourself.
+- `SECRETS_PROVIDER=env`: `/usewallet NAME` reads the environment variable `NAME`. Create and Import are refused, because a key kept only in the process would be lost with its funds at the next restart.
 
 Fund a trading wallet only with what you are willing to trade. `SOL_RESERVE` stays in it on buys for fees.
 

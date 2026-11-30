@@ -234,6 +234,42 @@ pub fn sign_transaction(bytes: &[u8], key: &Keypair) -> Result<(Vec<u8>, String)
     Ok((out, id))
 }
 
+/// Fee for one signature, in lamports.
+pub const BASE_FEE_LAMPORTS: u64 = 5_000;
+/// The least a system account may hold and still exist: a transfer must
+/// leave both ends at zero or at least this much.
+pub const RENT_EXEMPT_LAMPORTS: u64 = 890_880;
+
+/// A plain SOL transfer from `key` to `to`, as a signed legacy transaction:
+/// `(bytes, signature)`. One instruction, System Program `Transfer`.
+pub fn sol_transfer(key: &Keypair, to: &str, lamports: u64, recent_blockhash: &str) -> Result<(Vec<u8>, String), TxError> {
+    let to = key_bytes(to).ok_or_else(|| TxError("the destination is not a Solana address".into()))?;
+    let blockhash = key_bytes(recent_blockhash).ok_or_else(|| TxError("the blockhash is not 32 bytes of base58".into()))?;
+    let system = key_bytes(SYSTEM_PROGRAM).ok_or_else(|| TxError("system program".into()))?;
+    let from = key.public_bytes();
+    if from == to {
+        return err("a wallet cannot send to itself");
+    }
+    if lamports == 0 {
+        return err("nothing to send");
+    }
+    // header: one signer, no read-only signers, one read-only unsigned (the program)
+    let mut message = vec![1u8, 0, 1, 3];
+    message.extend_from_slice(&from);
+    message.extend_from_slice(&to);
+    message.extend_from_slice(&system);
+    message.extend_from_slice(&blockhash);
+    // one instruction: program 2, accounts [0 from, 1 to], data = u32 2 (Transfer) + u64 lamports
+    message.extend_from_slice(&[1, 2, 2, 0, 1, 12]);
+    message.extend_from_slice(&2u32.to_le_bytes());
+    message.extend_from_slice(&lamports.to_le_bytes());
+    let signature = key.sign(&message);
+    let mut out = vec![1u8];
+    out.extend_from_slice(&signature);
+    out.extend_from_slice(&message);
+    Ok((out, bs58::encode(signature).into_string()))
+}
+
 fn on_curve(bytes: &[u8; 32]) -> bool {
     CompressedEdwardsY(*bytes).decompress().is_some()
 }

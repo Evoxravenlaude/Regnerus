@@ -160,7 +160,7 @@ async fn the_rpc_client_asks_for_parsed_transactions_at_the_configured_commitmen
     assert_eq!(rpc.get_transaction("unknownSignature", Lane::Watch).await.unwrap(), None, "a null result is 'not there yet', not an error");
     let request = &node.requests("getTransaction")[0];
     assert_eq!(request["jsonrpc"], "2.0");
-    assert_eq!(request["params"], json!([SIG_PUMP_BUY, { "encoding": "jsonParsed", "commitment": "finalized", "maxSupportedTransactionVersion": 0 }]));
+    assert_eq!(request["params"], json!([SIG_PUMP_BUY, { "encoding": "jsonParsed", "commitment": "finalized", "maxSupportedTransactionVersion": 1 }]));
 
     let rows = rpc.get_signatures(WALLET, Some("s1"), 25, Lane::Watch).await.unwrap();
     assert_eq!(rows.iter().map(|r| r.signature.as_str()).collect::<Vec<_>>(), vec!["s3", "s2"]);

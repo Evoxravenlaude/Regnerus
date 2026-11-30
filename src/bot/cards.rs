@@ -43,11 +43,11 @@ fn mint_link(mint: &str) -> String {
 // ---- layout ----
 
 /// `🧭 <b>Title</b>`. `title` is HTML already.
-fn head(icon: &str, title: &str) -> String {
+pub(crate) fn head(icon: &str, title: &str) -> String {
     format!("{icon} <b>{title}</b>")
 }
 
-fn hint(text: &str) -> String {
+pub(crate) fn hint(text: &str) -> String {
     format!("<i>{text}</i>")
 }
 
@@ -609,7 +609,7 @@ pub fn home_card(view: &HomeView) -> Card {
     let mut keyboard = vec![
         vec![nav(counted("📋 Entities", view.entities), "entities"), nav(counted("🟡 Candidates", view.candidates), "candidates")],
         vec![nav(counted("📂 Positions", view.open), "positions"), nav("📊 Results".into(), "pnl")],
-        vec![nav(format!("⚙️ Copy · {copy_mode}"), "settings"), nav("👛 Wallet".into(), "wallets")],
+        vec![nav(format!("⚙️ Copy · {copy_mode}"), "settings"), nav("👛 Wallets".into(), "wallets")],
         vec![nav("🔎 Tools".into(), "tools"), nav("🩺 Status".into(), "status"), if view.paused { nav("▶️ Resume".into(), "resume") } else { nav("⏸ Pause".into(), "pause") }],
     ];
     if view.is_admin {
