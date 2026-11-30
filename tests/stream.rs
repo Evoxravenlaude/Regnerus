@@ -114,3 +114,20 @@ fn a_reconnect_rebuilds_subscriptions_without_replaying_signatures() {
     assert!(book.on_text(&note(500, "sig2", Value::Null)).0.is_some());
     assert_eq!(book.on_text(&note(101, "sig3", Value::Null)).0, None, "the old socket's subscription id means nothing now");
 }
+
+#[test]
+fn a_short_drop_after_a_long_connection_counts_from_the_drop() {
+    use regnerus::obs::health::Health;
+    use std::sync::atomic::Ordering;
+    let health = Health::new(1_000);
+    assert_eq!(health.down_for(1_030), Some(30), "never connected: counted from the start");
+    health.connected.store(true, Ordering::Relaxed);
+    health.last_connect_at.store(1_100, Ordering::Relaxed);
+    assert_eq!(health.down_for(2_000), None);
+    // Fifteen minutes up, then a ten-second gap: down for 10s, not 15m.
+    health.mark_down(2_000);
+    assert_eq!(health.down_for(2_010), Some(10));
+    // A failed reconnect while already down keeps the first drop's time.
+    health.mark_down(2_005);
+    assert_eq!(health.down_for(2_010), Some(10));
+}

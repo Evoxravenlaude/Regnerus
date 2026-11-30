@@ -363,13 +363,13 @@ pub async fn run_stream(
                 }
                 _ = shutdown.changed() => {
                     let _ = socket.close(None).await;
-                    health.connected.store(false, Ordering::Relaxed);
+                    health.mark_down(clock());
                     return;
                 }
             }
         };
 
-        health.connected.store(false, Ordering::Relaxed);
+        health.mark_down(clock());
         log::warn!("stream to {host} dropped ({reason}); reconnecting");
         if retry_main {
             failover.back_to_main();

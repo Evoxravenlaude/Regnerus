@@ -6,7 +6,6 @@
 //! signal, edited in place while more trades join it.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use crate::app::App;
@@ -461,10 +460,6 @@ impl App {
 
     /// Whether the stream looks stuck, for the health message.
     pub fn stream_down_for(&self) -> Option<i64> {
-        if self.health.connected.load(Ordering::Relaxed) {
-            return None;
-        }
-        let since = self.health.last_connect_at.load(Ordering::Relaxed).max(self.health.started_at.load(Ordering::Relaxed));
-        Some(self.now() - since)
+        self.health.down_for(self.now())
     }
 }

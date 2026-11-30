@@ -16,6 +16,8 @@ pub struct Health {
     pub on_fallback: AtomicBool,
     pub connects: AtomicU64,
     pub last_connect_at: AtomicI64,
+    /// When the stream last went from connected to down.
+    pub last_drop_at: AtomicI64,
     pub last_event_at: AtomicI64,
     pub subscriptions: AtomicUsize,
     pub events: AtomicU64,
@@ -55,6 +57,24 @@ impl Health {
         let health = Health::default();
         health.started_at.store(now, Ordering::Relaxed);
         health
+    }
+
+    /// Marks the stream down, keeping the time of the drop (not of a later
+    /// failed reconnect).
+    pub fn mark_down(&self, now: i64) {
+        if self.connected.swap(false, Ordering::Relaxed) {
+            self.last_drop_at.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// Seconds the stream has been down, counted from the drop (or from the
+    /// start, if it never connected). `None` while it is up.
+    pub fn down_for(&self, now: i64) -> Option<i64> {
+        if self.connected.load(Ordering::Relaxed) {
+            return None;
+        }
+        let since = self.last_drop_at.load(Ordering::Relaxed).max(self.started_at.load(Ordering::Relaxed));
+        Some(now - since)
     }
 
     pub fn bump(counter: &AtomicU64) {
