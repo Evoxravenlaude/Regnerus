@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::app::Prompt;
 use crate::bot::cards::{self, TransferRow, WalletView};
 use crate::bot::png;
-use crate::bot::telegram::{Card, answer_callback, delete, edit, edit_photo, send, send_photo};
+use crate::bot::telegram::{Card, answer_callback, delete, edit, edit_caption, edit_photo, send, send_photo};
 use crate::bot::wallets::looks_like_secret;
 use crate::model::*;
 use crate::store::StoreResult;
@@ -207,9 +207,13 @@ impl App {
                     edit(self.tg.as_ref(), chat, message_id, card).await;
                 }
             }
+            // A text screen opened from the picture keeps the picture: only the
+            // caption and buttons change. Too long for a caption, it goes as text.
             (Some(message_id), None) if over_photo => {
-                delete(self.tg.as_ref(), chat, message_id).await;
-                self.reply(user, chat, card).await;
+                if !edit_caption(self.tg.as_ref(), chat, message_id, card).await {
+                    delete(self.tg.as_ref(), chat, message_id).await;
+                    self.reply(user, chat, card).await;
+                }
             }
             (Some(message_id), None) => {
                 edit(self.tg.as_ref(), chat, message_id, card).await;

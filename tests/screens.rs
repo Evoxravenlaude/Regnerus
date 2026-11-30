@@ -126,7 +126,7 @@ async fn a_signal_card_merged_with_other_news_is_updated_by_a_new_card() {
 // ---- the picture home ----
 
 #[tokio::test(start_paused = true)]
-async fn home_is_a_picture_and_screens_swap_between_picture_and_text() {
+async fn home_is_a_picture_and_screens_keep_it_as_they_change() {
     let h = harness_with(&[("CARDS", "on")]);
     h.say(ADMIN, "/start").await;
     let photo = calls(&h, "sendPhoto").pop().expect("home goes as a picture");
@@ -134,17 +134,39 @@ async fn home_is_a_picture_and_screens_swap_between_picture_and_text() {
     assert!(photo["caption"].as_str().unwrap().contains("Regnerus") && photo["parse_mode"] == "HTML");
     assert!(photo["reply_markup"]["inline_keyboard"].to_string().contains("m:entities"));
     assert!(h.tg.sent_to(ADMIN).is_empty(), "no text copy of it");
+    let home = *h.tg.photos.lock().iter().next().unwrap();
 
-    // Home photo → a text screen: the picture is deleted and the text sent.
     let pressed_on_photo = |data: &str, message_id: i64| {
         serde_json::json!({ "update_id": 2, "callback_query": { "id": "cb", "from": { "id": ADMIN }, "data": data,
             "message": { "message_id": message_id, "chat": { "id": ADMIN, "type": "private" }, "photo": [{ "file_id": "x" }] } } })
     };
-    h.tg.clear();
-    h.app.on_update(&pressed_on_photo("m:settings", 1)).await;
+    // Home picture → a screen: the picture stays, its caption and buttons change.
+    for screen in ["m:settings", "m:wallets", "m:tools"] {
+        h.tg.clear();
+        h.app.on_update(&pressed_on_photo(screen, home)).await;
+        settle().await;
+        let caption = calls(&h, "editMessageCaption").pop().unwrap_or_else(|| panic!("{screen} drawn on the picture"));
+        assert_eq!(caption["message_id"], home);
+        assert!(calls(&h, "deleteMessage").is_empty() && h.tg.sent_to(ADMIN).is_empty(), "{screen}: nothing deleted or sent");
+    }
+    // A question asked on the picture is answered there too: the typed value
+    // replaces the caption, and the typed message goes.
+    h.app.on_update(&pressed_on_photo("p:size", home)).await;
     settle().await;
-    assert_eq!(calls(&h, "deleteMessage")[0]["message_id"], 1);
-    assert!(h.tg.last_to(ADMIN).contains("Copy settings"));
+    h.tg.clear();
+    h.say(ADMIN, "0.2").await;
+    let saved = calls(&h, "editMessageCaption").pop().expect("the answer lands on the picture");
+    assert!(saved["caption"].as_str().unwrap().contains("Saved"), "{saved}");
+    assert_eq!(calls(&h, "deleteMessage")[0]["message_id"], 10, "the typed answer");
+
+    // A screen too long for a caption goes as text, in place of the picture.
+    let help = regnerus::bot::cards::help_card(true);
+    assert!(regnerus::bot::telegram::visible_len(&help.text) > regnerus::bot::telegram::CAPTION_LIMIT, "help is the long one");
+    h.tg.clear();
+    h.app.on_update(&pressed_on_photo("m:help", home)).await;
+    settle().await;
+    assert_eq!(calls(&h, "deleteMessage")[0]["message_id"], home);
+    assert!(h.tg.last_to(ADMIN).contains("/track"));
 
     // Text → home: the picture is sent, then the text deleted.
     h.tg.clear();
@@ -161,6 +183,14 @@ async fn home_is_a_picture_and_screens_swap_between_picture_and_text() {
     assert_eq!(media["message_id"], 3);
     assert!(media["media"].as_str().unwrap().contains("attach://card"));
     assert!(calls(&h, "deleteMessage").is_empty() && calls(&h, "sendPhoto").is_empty());
+}
+
+#[test]
+fn a_caption_is_measured_as_telegram_counts_it() {
+    use regnerus::bot::telegram::visible_len;
+    assert_eq!(visible_len("<b>Hi</b> &amp; <a href=\"https://x.y/very/long\">you</a>"), 8);
+    assert_eq!(visible_len("a &lt;b&gt; c"), 7);
+    assert_eq!(visible_len("tom & jerry"), 11, "a bare ampersand is one character");
 }
 
 #[tokio::test(start_paused = true)]

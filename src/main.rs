@@ -140,7 +140,7 @@ async fn run(settings: Settings) -> ExitCode {
     };
     let budget = budget_of(&settings);
     let rpc = match SolanaRpc::new(&settings.solana_rpc_url, settings.commitment, budget.clone()) {
-        Ok(rpc) => rpc,
+        Ok(rpc) => rpc.with_fallback(&settings.solana_fallback_rpc_url),
         Err(error) => {
             log::error!("could not build the RPC client: {error}");
             return ExitCode::FAILURE;
@@ -225,7 +225,7 @@ fn tool_rpc(settings: &Settings) -> Result<SolanaRpc, String> {
     if settings.solana_rpc_url.is_empty() {
         return Err("SOLANA_RPC_URL is not set.".to_string());
     }
-    SolanaRpc::new(&settings.solana_rpc_url, settings.commitment, budget_of(settings))
+    SolanaRpc::new(&settings.solana_rpc_url, settings.commitment, budget_of(settings)).map(|rpc| rpc.with_fallback(&settings.solana_fallback_rpc_url))
 }
 
 async fn fetch(settings: &Settings, signature: &str) -> Result<serde_json::Value, String> {

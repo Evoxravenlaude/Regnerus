@@ -3,7 +3,7 @@
 //! The URL usually carries an API key, so it is never logged; only its host is.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,6 +15,9 @@ use crate::util::host_of;
 /// JSON-RPC's own code for "too many requests", as Solana nodes send it.
 const RPC_RATE_LIMITED: i64 = -32429;
 const ATTEMPTS: u32 = 3;
+/// After the main RPC fails a call outright, calls go to the fallback for
+/// this long before the main one is tried again.
+pub const FALLBACK_HOLD_S: i64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Commitment {
@@ -103,16 +106,50 @@ pub trait ChainRpc: Send + Sync {
 pub struct SolanaRpc {
     url: String,
     host: String,
+    /// A second provider, used only while the main one is failing:
+    /// `(url, host)`. Its key is redacted from errors like the main one's.
+    fallback: Option<(String, String)>,
+    /// Unix seconds until which calls go straight to the fallback.
+    main_down_until: AtomicI64,
     client: reqwest::Client,
     budget: Arc<Budget>,
     commitment: Commitment,
     next_id: AtomicU64,
 }
 
+fn unix_now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Whether a failed call says the provider is down or out of capacity,
+/// rather than that the request itself was wrong.
+fn provider_failed(error: &RpcError) -> bool {
+    matches!(error, RpcError::Transport(_) | RpcError::Decode(_) | RpcError::RateLimited) || matches!(error, RpcError::Http(status) if *status >= 500 || *status == 401 || *status == 403)
+}
+
 impl SolanaRpc {
     pub fn new(url: &str, commitment: Commitment, budget: Arc<Budget>) -> Result<Self, String> {
         let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(20)).pool_max_idle_per_host(8).build().map_err(|e| e.to_string())?;
-        Ok(SolanaRpc { url: url.to_string(), host: host_of(url), client, budget, commitment: commitment.for_history(), next_id: AtomicU64::new(1) })
+        Ok(SolanaRpc { url: url.to_string(), host: host_of(url), fallback: None, main_down_until: AtomicI64::new(0), client, budget, commitment: commitment.for_history(), next_id: AtomicU64::new(1) })
+    }
+
+    /// Adds a second provider for when the main one is down. An empty URL adds none.
+    pub fn with_fallback(mut self, url: &str) -> Self {
+        let url = url.trim();
+        if !url.is_empty() && url != self.url {
+            self.fallback = Some((url.to_string(), host_of(url)));
+        }
+        self
+    }
+
+    /// The fallback's host, when there is one.
+    pub fn fallback_host(&self) -> Option<&str> {
+        self.fallback.as_ref().map(|(_, host)| host.as_str())
+    }
+
+    /// Whether calls are going to the fallback right now.
+    pub fn on_fallback(&self) -> bool {
+        self.fallback.is_some() && unix_now() < self.main_down_until.load(Ordering::Relaxed)
     }
 
     pub fn host(&self) -> &str {
@@ -121,11 +158,15 @@ impl SolanaRpc {
 
     /// A reqwest error can quote the URL, key included.
     fn redact(&self, text: String) -> String {
-        text.replace(&self.url, &self.host)
+        let text = text.replace(&self.url, &self.host);
+        match &self.fallback {
+            Some((url, host)) => text.replace(url, host),
+            None => text,
+        }
     }
 
-    async fn post_once(&self, body: &Value) -> Result<Value, RpcError> {
-        let response = self.client.post(&self.url).json(body).send().await.map_err(|e| RpcError::Transport(self.redact(e.to_string())))?;
+    async fn post_once(&self, url: &str, body: &Value) -> Result<Value, RpcError> {
+        let response = self.client.post(url).json(body).send().await.map_err(|e| RpcError::Transport(self.redact(e.to_string())))?;
         let status = response.status().as_u16();
         if status == 429 {
             let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
@@ -150,12 +191,31 @@ impl SolanaRpc {
     }
 
     /// One call, retried on rate limits, 5xx answers and transport errors.
+    /// When the main RPC still fails and a fallback is set, the call goes to
+    /// the fallback, and so do the calls of the next `FALLBACK_HOLD_S`.
     pub async fn call(&self, method: &str, params: Value, lane: Lane) -> Result<Value, RpcError> {
+        let Some((fallback_url, fallback_host)) = &self.fallback else { return self.call_on(&self.url, &self.host, method, &params, lane).await };
+        if unix_now() < self.main_down_until.load(Ordering::Relaxed) {
+            return self.call_on(fallback_url, fallback_host, method, &params, lane).await;
+        }
+        match self.call_on(&self.url, &self.host, method, &params, lane).await {
+            Err(error) if provider_failed(&error) => {
+                let was_up = self.main_down_until.swap(unix_now() + FALLBACK_HOLD_S, Ordering::Relaxed) <= unix_now();
+                if was_up {
+                    log::warn!("RPC {} is failing ({error}); using {fallback_host} for {FALLBACK_HOLD_S}s", self.host);
+                }
+                self.call_on(fallback_url, fallback_host, method, &params, lane).await
+            }
+            other => other,
+        }
+    }
+
+    async fn call_on(&self, url: &str, host: &str, method: &str, params: &Value, lane: Lane) -> Result<Value, RpcError> {
         let mut last = RpcError::Transport("no attempt was made".into());
         for attempt in 0..ATTEMPTS {
             self.budget.acquire(lane, 1).await.map_err(|e| RpcError::Budget(e.to_string()))?;
             let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-            match self.post_once(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
+            match self.post_once(url, &json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).await {
                 Ok(result) => return Ok(result),
                 // The budget is now standing down; the next acquire waits it out.
                 Err(RpcError::RateLimited) => last = RpcError::RateLimited,
@@ -167,7 +227,7 @@ impl SolanaRpc {
                 tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
             }
         }
-        log::warn!("{method} on {} failed after {ATTEMPTS} attempts: {last}", self.host);
+        log::warn!("{method} on {host} failed after {ATTEMPTS} attempts: {last}");
         Err(last)
     }
 }

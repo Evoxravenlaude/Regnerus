@@ -56,7 +56,7 @@ pub async fn serve(app: Arc<App>, stopped: watch::Receiver<bool>) {
     let (events_in, mut events) = mpsc::channel::<StreamMsg>(1_024);
 
     let stream = tokio::spawn(run_stream(
-        StreamConfig { ws_url: settings.solana_ws_url.clone(), commitment: settings.commitment.as_str().to_string() },
+        StreamConfig { ws_url: settings.solana_ws_url.clone(), fallback_ws_url: settings.solana_fallback_ws_url.clone(), commitment: settings.commitment.as_str().to_string() },
         app.clone() as Arc<dyn AddressSource>,
         events_in,
         app.health.clone(),

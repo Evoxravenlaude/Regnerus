@@ -315,7 +315,7 @@ pub async fn set_command_menu(tg: &dyn TelegramCall, admins: &[i64]) {
         ("pnl", "Results"),
         ("paper", "Paper results by entity"),
         ("settings", "Copy settings"),
-        ("wallets", "Your trading wallet"),
+        ("wallets", "Your trading wallets"),
         ("health", "Stream and trader status"),
         ("budget", "RPC credits"),
         ("help", "Every command"),
@@ -362,6 +362,56 @@ pub async fn edit(tg: &dyn TelegramCall, chat: i64, message_id: i64, card: &Card
         payload["reply_markup"] = json!({ "inline_keyboard": [] });
     }
     let reply = tg.call("editMessageText", payload, false).await;
+    if reply.ok || reply.error.contains("message is not modified") {
+        return true;
+    }
+    // A screen shown on the home picture is a caption, not text.
+    reply.error.contains("no text in the message") && edit_caption(tg, chat, message_id, card).await
+}
+
+/// The characters Telegram counts against a limit: the text with its HTML
+/// tags gone and each entity (`&amp;`) as one character.
+pub fn visible_len(html: &str) -> usize {
+    let mut count = 0;
+    let mut in_tag = false;
+    let mut in_entity = false;
+    for c in html.chars() {
+        if in_tag {
+            in_tag = c != '>';
+            continue;
+        }
+        if in_entity {
+            if c == ';' {
+                in_entity = false;
+                continue;
+            }
+            if c.is_ascii_alphanumeric() || c == '#' {
+                continue;
+            }
+            in_entity = false;
+        }
+        match c {
+            '<' => in_tag = true,
+            '&' => {
+                in_entity = true;
+                count += 1;
+            }
+            _ => count += 1,
+        }
+    }
+    count
+}
+
+/// Puts a card on a picture message as its caption, keeping the picture:
+/// moving between screens on the home picture does not replace the message.
+/// `false` when the card is too long for a caption, or Telegram refused.
+pub async fn edit_caption(tg: &dyn TelegramCall, chat: i64, message_id: i64, card: &Card) -> bool {
+    if visible_len(&card.text) > CAPTION_LIMIT {
+        return false;
+    }
+    let mut payload = json!({ "chat_id": chat, "message_id": message_id, "caption": card.text, "parse_mode": "HTML" });
+    payload["reply_markup"] = markup(&card.keyboard);
+    let reply = tg.call("editMessageCaption", payload, false).await;
     reply.ok || reply.error.contains("message is not modified")
 }
 
@@ -380,7 +430,7 @@ fn photo_fields(card: &Card) -> Value {
 /// Sends a picture with the card as its caption. `None` when Telegram
 /// refused it or the caption is too long: the caller sends the text.
 pub async fn send_photo(tg: &dyn TelegramCall, chat: i64, png: Vec<u8>, card: &Card) -> Option<i64> {
-    if card.text.chars().count() > CAPTION_LIMIT {
+    if visible_len(&card.text) > CAPTION_LIMIT {
         return None;
     }
     let mut fields = photo_fields(card);
@@ -394,7 +444,7 @@ pub async fn send_photo(tg: &dyn TelegramCall, chat: i64, png: Vec<u8>, card: &C
 
 /// Replaces a picture message's picture, caption and buttons in place.
 pub async fn edit_photo(tg: &dyn TelegramCall, chat: i64, message_id: i64, png: Vec<u8>, card: &Card) -> bool {
-    if card.text.chars().count() > CAPTION_LIMIT {
+    if visible_len(&card.text) > CAPTION_LIMIT {
         return false;
     }
     let mut fields = json!({

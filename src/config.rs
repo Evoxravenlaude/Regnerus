@@ -46,6 +46,10 @@ pub struct Settings {
     pub db_schema: String,
     pub solana_rpc_url: String,
     pub solana_ws_url: String,
+    /// A second provider (Helius, say) used only while the main one is
+    /// down: HTTP calls fail over to it, and so does the stream.
+    pub solana_fallback_rpc_url: String,
+    pub solana_fallback_ws_url: String,
     pub commitment: Commitment,
     pub rpc_requests_per_min: f64,
     pub rpc_burst: f64,
@@ -157,6 +161,11 @@ impl Settings {
         if solana_ws_url.is_empty() {
             solana_ws_url = ws_url_from(&solana_rpc_url);
         }
+        let solana_fallback_rpc_url = text("SOLANA_FALLBACK_RPC_URL");
+        let mut solana_fallback_ws_url = text("SOLANA_FALLBACK_WS_URL");
+        if solana_fallback_ws_url.is_empty() {
+            solana_fallback_ws_url = ws_url_from(&solana_fallback_rpc_url);
+        }
         let db_schema = text("DB_SCHEMA");
         Settings {
             telegram_bot_token: text("TELEGRAM_BOT_TOKEN"),
@@ -165,6 +174,8 @@ impl Settings {
             db_schema: if db_schema.is_empty() { "regnerus".to_string() } else { db_schema },
             solana_rpc_url,
             solana_ws_url,
+            solana_fallback_rpc_url,
+            solana_fallback_ws_url,
             commitment: Commitment::parse(&text("SOLANA_COMMITMENT")).unwrap_or(Commitment::Finalized),
             rpc_requests_per_min: number("RPC_REQUESTS_PER_MIN", 600.0).max(1.0),
             rpc_burst: number("RPC_BURST", 40.0).max(1.0),
@@ -241,6 +252,9 @@ impl Settings {
             out.push("SOLANA_RPC_URL is not set (an https RPC endpoint with WebSocket support).".to_string());
         } else if !self.solana_rpc_url.starts_with("http") {
             out.push("SOLANA_RPC_URL must start with http:// or https://.".to_string());
+        }
+        if !self.solana_fallback_rpc_url.is_empty() && !self.solana_fallback_rpc_url.starts_with("http") {
+            out.push("SOLANA_FALLBACK_RPC_URL must start with http:// or https://.".to_string());
         }
         if self.live_mode && self.live_ack != LIVE_ACK_PHRASE {
             out.push(format!("EXECUTION_LIVE_MODE is on but EXECUTION_LIVE_ACK is not the phrase {LIVE_ACK_PHRASE}. Set it to send real orders, or turn EXECUTION_LIVE_MODE off."));

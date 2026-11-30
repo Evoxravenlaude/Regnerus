@@ -423,6 +423,7 @@ fn settings_have_safe_defaults_and_say_what_is_missing() {
         "ADMIN_IDS" => Some("11, 22;33 junk".to_string()),
         "SOLANA_RPC_URL" => Some("https://rpc.example/v2/KEY".to_string()),
         "SOLANA_COMMITMENT" => Some("Confirmed".to_string()),
+        "SOLANA_FALLBACK_RPC_URL" => Some("https://fallback.example/?api-key=K2".to_string()),
         "BACKFILL_INTERVAL_S" => Some("5".to_string()),
         "RPC_FORENSICS_SHARE" => Some("7".to_string()),
         _ => None,
@@ -432,6 +433,8 @@ fn settings_have_safe_defaults_and_say_what_is_missing() {
     assert_eq!(set.telegram_bot_token, "123:abc");
     assert_eq!(set.admin_ids.iter().copied().collect::<Vec<_>>(), vec![11, 22, 33]);
     assert_eq!(set.solana_ws_url, "wss://rpc.example/v2/KEY", "derived from the http URL");
+    assert_eq!(set.solana_fallback_ws_url, "wss://fallback.example/?api-key=K2", "the fallback's socket too");
+    assert!(Settings::from_lookup(&|_: &str| None).solana_fallback_ws_url.is_empty(), "no fallback unless set");
     assert_eq!(set.commitment, Commitment::Confirmed);
     assert_eq!(set.backfill_interval_s, 30, "never more often than every 30 s");
     assert_eq!(set.forensics_share, 1.0, "clamped");

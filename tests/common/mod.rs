@@ -140,6 +140,8 @@ pub struct FakeTelegram {
     next_id: AtomicI64,
     /// Chats whose sends fail, as when a user has blocked the bot.
     pub blocked: Mutex<HashSet<i64>>,
+    /// Messages sent as pictures: they have a caption, not text.
+    pub photos: Mutex<HashSet<i64>>,
 }
 
 impl FakeTelegram {
@@ -192,6 +194,8 @@ impl TelegramCall for FakeTelegram {
     async fn call(&self, method: &str, payload: Value, _long_poll: bool) -> TgReply {
         self.calls.lock().push((method.to_string(), payload.clone()));
         match method {
+            // As Telegram does: a picture message has a caption, not text.
+            "editMessageText" if payload["message_id"].as_i64().is_some_and(|id| self.photos.lock().contains(&id)) => TgReply::failed("Bad Request: there is no text in the message to edit"),
             "sendMessage" => {
                 if self.blocked.lock().contains(&payload["chat_id"].as_i64().unwrap_or(0)) {
                     return TgReply::failed("Forbidden: bot was blocked by the user");
@@ -211,7 +215,11 @@ impl TelegramCall for FakeTelegram {
             return TgReply::failed("Forbidden: bot was blocked by the user");
         }
         match method {
-            "sendPhoto" => TgReply::ok(json!({ "message_id": self.next_id.fetch_add(1, Ordering::Relaxed) + 1 })),
+            "sendPhoto" => {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                self.photos.lock().insert(id);
+                TgReply::ok(json!({ "message_id": id }))
+            }
             _ => TgReply::ok(json!({})),
         }
     }

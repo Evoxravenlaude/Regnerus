@@ -8,7 +8,7 @@ It is one Rust process with a Postgres database and a Telegram bot in front.
 
 ## What it does
 
-**Watches.** One WebSocket to your RPC, one `logsSubscribe` per watched address. Every transaction of a watched wallet is fetched, read as a trade or as transfers, stored, and (for linked wallets) turned into a card. A backfill pass from a stored cursor catches whatever the socket missed.
+**Watches.** One WebSocket to your RPC, one `logsSubscribe` per watched address. Every transaction of a watched wallet is fetched, read as a trade or as transfers, stored, and (for linked wallets) turned into a card. A backfill pass from a stored cursor catches whatever the socket missed. With `SOLANA_FALLBACK_RPC_URL` set (Helius, say), a second provider stands in while the main one is down: failing calls move to it for a minute at a time, and the stream moves to it after three failures in a row and tries the main one again every 15 minutes.
 
 **Works out whose wallet it is.** This is the trail engine and the clusters. Each finding is a row of evidence with points; a wallet's score is the sum, capped per family.
 

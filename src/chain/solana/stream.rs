@@ -28,6 +28,13 @@ const STALE_AFTER: Duration = Duration::from_secs(90);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const BASE_BACKOFF_MS: u64 = 1_000;
 const MAX_BACKOFF_MS: u64 = 60_000;
+/// Failed connects or early drops in a row before the stream moves to the
+/// other provider.
+pub const FAIL_OVER_AFTER: u32 = 3;
+/// How long the stream stays on the fallback before trying the main provider again.
+pub const RETRY_MAIN_AFTER: Duration = Duration::from_secs(15 * 60);
+/// A connection that lived this long was healthy: its drop starts a new count.
+const STEADY_AFTER: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamMsg {
@@ -170,7 +177,38 @@ impl SubBook {
 
 pub struct StreamConfig {
     pub ws_url: String,
+    /// A second provider's socket, used while the main one is down. Empty: none.
+    pub fallback_ws_url: String,
     pub commitment: String,
+}
+
+/// Which provider the stream is on, and how many times in a row it failed.
+/// The fallback is a stand-in: after `RETRY_MAIN_AFTER` the main one is tried again.
+struct Failover {
+    has_fallback: bool,
+    on_fallback: bool,
+    failures: u32,
+    since: Instant,
+}
+
+impl Failover {
+    /// Counts a failure. `true` when it moved the stream to the other provider.
+    fn fail(&mut self) -> bool {
+        self.failures += 1;
+        if !self.has_fallback || self.failures < FAIL_OVER_AFTER {
+            return false;
+        }
+        self.on_fallback = !self.on_fallback;
+        self.failures = 0;
+        self.since = Instant::now();
+        true
+    }
+
+    fn back_to_main(&mut self) {
+        self.on_fallback = false;
+        self.failures = 0;
+        self.since = Instant::now();
+    }
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -191,7 +229,9 @@ pub async fn run_stream(
     refresh: Arc<Notify>,
     mut shutdown: watch::Receiver<bool>,
 ) {
-    let host = host_of(&config.ws_url);
+    let main_host = host_of(&config.ws_url);
+    let fallback_host = host_of(&config.fallback_ws_url);
+    let mut failover = Failover { has_fallback: !config.fallback_ws_url.is_empty() && config.fallback_ws_url != config.ws_url, on_fallback: false, failures: 0, since: Instant::now() };
     let mut book = SubBook::new(&config.commitment);
     let mut attempt: u32 = 0;
 
@@ -199,7 +239,16 @@ pub async fn run_stream(
         if *shutdown.borrow() {
             return;
         }
-        let connecting = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(config.ws_url.as_str()));
+        let (url, host) = if failover.on_fallback { (config.fallback_ws_url.as_str(), fallback_host.as_str()) } else { (config.ws_url.as_str(), main_host.as_str()) };
+        // Logged without the path, which holds the key.
+        let switched = |failover: &Failover| {
+            if failover.on_fallback {
+                log::warn!("stream: {main_host} keeps failing; streaming from the fallback {fallback_host} for now");
+            } else {
+                log::warn!("stream: the fallback {fallback_host} keeps failing too; back to {main_host}");
+            }
+        };
+        let connecting = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(url));
         let socket = tokio::select! {
             result = connecting => result,
             _ = shutdown.changed() => return,
@@ -207,13 +256,21 @@ pub async fn run_stream(
         let mut socket = match socket {
             Ok(Ok((socket, _response))) => socket,
             Ok(Err(error)) => {
-                log::warn!("stream connect to {host} failed: {}", error.to_string().replace(&config.ws_url, &host));
+                log::warn!("stream connect to {host} failed: {}", error.to_string().replace(url, host));
+                if failover.fail() {
+                    switched(&failover);
+                    attempt = 0;
+                }
                 attempt += 1;
                 tokio::select! { _ = tokio::time::sleep(backoff(attempt)) => {}, _ = shutdown.changed() => return }
                 continue;
             }
             Err(_) => {
                 log::warn!("stream connect to {host} timed out");
+                if failover.fail() {
+                    switched(&failover);
+                    attempt = 0;
+                }
                 attempt += 1;
                 tokio::select! { _ = tokio::time::sleep(backoff(attempt)) => {}, _ = shutdown.changed() => return }
                 continue;
@@ -233,6 +290,7 @@ pub async fn run_stream(
             attempt = 0;
             let (wallets, _) = book.scope();
             health.connected.store(true, Ordering::Relaxed);
+            health.on_fallback.store(failover.on_fallback, Ordering::Relaxed);
             health.connects.fetch_add(1, Ordering::Relaxed);
             health.last_connect_at.store(clock(), Ordering::Relaxed);
             health.subscriptions.store(wallets, Ordering::Relaxed);
@@ -242,6 +300,8 @@ pub async fn run_stream(
             }
         }
 
+        let connected_at = Instant::now();
+        let mut retry_main = false;
         let mut last_seen = Instant::now();
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -272,9 +332,14 @@ pub async fn run_stream(
                     }
                     Some(Ok(Message::Close(_))) | None => break "socket closed".to_string(),
                     Some(Ok(_)) => last_seen = Instant::now(), // pings, pongs, binary
-                    Some(Err(error)) => break format!("socket error: {}", error.to_string().replace(&config.ws_url, &host)),
+                    Some(Err(error)) => break format!("socket error: {}", error.to_string().replace(url, host)),
                 },
                 _ = ping.tick() => {
+                    if failover.on_fallback && failover.since.elapsed() > RETRY_MAIN_AFTER {
+                        retry_main = true;
+                        let _ = socket.close(None).await;
+                        break format!("trying {main_host} again");
+                    }
                     if last_seen.elapsed() > STALE_AFTER {
                         break format!("stale for {}s", last_seen.elapsed().as_secs());
                     }
@@ -306,6 +371,18 @@ pub async fn run_stream(
 
         health.connected.store(false, Ordering::Relaxed);
         log::warn!("stream to {host} dropped ({reason}); reconnecting");
+        if retry_main {
+            failover.back_to_main();
+            attempt = 0;
+        } else {
+            if connected_at.elapsed() > STEADY_AFTER {
+                failover.failures = 0;
+            }
+            if failover.fail() {
+                switched(&failover);
+                attempt = 0;
+            }
+        }
         attempt += 1;
         tokio::select! { _ = tokio::time::sleep(backoff(attempt)) => {}, _ = shutdown.changed() => return }
     }

@@ -495,7 +495,11 @@ fn capitalised(word: &str) -> String {
 // ---- status ----
 
 pub fn health_card(health: &HealthSnapshot, counts: &Counts, rpc_host: &str, commitment: &str, now: i64) -> Card {
-    let (dot, stream) = if health.connected { ("🟢", "connected") } else { ("🔴", "DOWN") };
+    let (dot, stream) = match (health.connected, health.on_fallback) {
+        (true, false) => ("🟢", "connected"),
+        (true, true) => ("🟡", "on the fallback (main provider down)"),
+        (false, _) => ("🔴", "DOWN"),
+    };
     let last_event = if health.last_event_at == 0 { "none yet".to_string() } else { format!("{} ago", ago(now - health.last_event_at)) };
     let delay = match (health.delay_median_s, health.delay_p90_s) {
         (Some(median), Some(p90)) => format!("median {median}s, 9 in 10 within {p90}s ({} trades)", health.delay_samples),

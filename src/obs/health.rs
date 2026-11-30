@@ -12,6 +12,8 @@ const DELAY_SAMPLES: usize = 200;
 pub struct Health {
     pub started_at: AtomicI64,
     pub connected: AtomicBool,
+    /// The stream is on the fallback provider, the main one being down.
+    pub on_fallback: AtomicBool,
     pub connects: AtomicU64,
     pub last_connect_at: AtomicI64,
     pub last_event_at: AtomicI64,
@@ -31,6 +33,7 @@ pub struct Health {
 pub struct HealthSnapshot {
     pub started_at: i64,
     pub connected: bool,
+    pub on_fallback: bool,
     pub connects: u64,
     pub last_connect_at: i64,
     pub last_event_at: i64,
@@ -73,6 +76,7 @@ impl Health {
         HealthSnapshot {
             started_at: self.started_at.load(Ordering::Relaxed),
             connected: self.connected.load(Ordering::Relaxed),
+            on_fallback: self.on_fallback.load(Ordering::Relaxed),
             connects: self.connects.load(Ordering::Relaxed),
             last_connect_at: self.last_connect_at.load(Ordering::Relaxed),
             last_event_at: self.last_event_at.load(Ordering::Relaxed),

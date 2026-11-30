@@ -611,3 +611,72 @@ async fn the_key_provider_reads_and_stores_secrets_by_name() {
     assert_eq!(server.seen.lock().len(), before);
     assert!(DopplerKeys::new("", "", "regnerus", "prd").is_err());
 }
+
+// ---- a fallback provider while the main one is down ----
+
+#[tokio::test]
+async fn calls_move_to_the_fallback_while_the_main_rpc_is_down_and_never_show_either_key() {
+    let node = MockNode::start().await;
+    node.state.lock().sigs.insert(WALLET.to_string(), vec!["s2".to_string(), "s1".to_string()]);
+    tls_provider();
+    let budget = Arc::new(Budget::new(BudgetConfig { requests_per_min: 6_000.0, burst: 100.0, daily_credits: 1_000_000, forensics_share: 0.3 }, system_clock()));
+    let rpc = SolanaRpc::new("http://127.0.0.1:9/v2/MAINKEY", Commitment::Finalized, budget).unwrap().with_fallback(&node.url());
+    assert_eq!(rpc.fallback_host(), Some(node.addr.to_string().as_str()));
+    assert!(!rpc.on_fallback());
+
+    let rows = rpc.get_signatures(WALLET, None, 25, Lane::Watch).await.expect("answered by the fallback");
+    assert_eq!(rows.len(), 2);
+    assert!(rpc.on_fallback(), "the main one is skipped for a while");
+    rpc.get_signatures(WALLET, None, 25, Lane::Watch).await.unwrap();
+    assert_eq!(node.requests("getSignaturesForAddress").len(), 2);
+
+    // A request the node itself rejects is not a reason to change provider.
+    let plain = SolanaRpc::new(&node.url(), Commitment::Finalized, Arc::new(Budget::new(BudgetConfig::default(), system_clock()))).unwrap().with_fallback("http://127.0.0.1:9/v2/OTHERKEY");
+    assert_eq!(plain.get_transaction("unknown", Lane::Watch).await.unwrap(), None);
+    assert!(!plain.on_fallback());
+
+    // Both down: the error names hosts, never a key.
+    let dead = SolanaRpc::new("http://127.0.0.1:9/v2/MAINKEY", Commitment::Finalized, Arc::new(Budget::new(BudgetConfig::default(), system_clock())))
+        .unwrap()
+        .with_fallback("http://127.0.0.1:9/v3/FALLBACKKEY");
+    let error = dead.get_transaction("x", Lane::Watch).await.unwrap_err().to_string();
+    assert!(!error.contains("MAINKEY") && !error.contains("FALLBACKKEY"), "{error}");
+}
+
+struct Watching(Vec<String>);
+
+#[async_trait]
+impl regnerus::chain::solana::stream::AddressSource for Watching {
+    async fn addresses(&self) -> Vec<String> {
+        self.0.clone()
+    }
+}
+
+#[tokio::test]
+async fn the_stream_moves_to_the_fallback_when_the_main_socket_keeps_failing() {
+    use regnerus::chain::solana::stream::{StreamConfig, StreamMsg, run_stream};
+    let fallback = MockWs::start().await;
+    let health = Arc::new(regnerus::obs::health::Health::new(unix_now()));
+    let (events_in, mut events) = tokio::sync::mpsc::channel(16);
+    let (stop, stopped) = watch::channel(false);
+    let stream = tokio::spawn(run_stream(
+        StreamConfig { ws_url: "ws://127.0.0.1:9/v2/MAINKEY".into(), fallback_ws_url: format!("ws://{}/v2/FALLBACKKEY", fallback.addr), commitment: "confirmed".into() },
+        Arc::new(Watching(vec![WALLET.to_string()])),
+        events_in,
+        health.clone(),
+        system_clock(),
+        Arc::new(tokio::sync::Notify::new()),
+        stopped,
+    ));
+    // Three failed connects to the main socket, then the fallback.
+    let connected = tokio::time::timeout(Duration::from_secs(15), events.recv()).await.expect("connected within the backoff").unwrap();
+    assert!(matches!(connected, StreamMsg::Connected { wallets: 1 }));
+    eventually("the subscription on the fallback (logsSubscribe)", || fallback.subscribed() == vec![WALLET.to_string()]).await;
+    assert!(health.snapshot().on_fallback && health.snapshot().connected);
+
+    fallback.commands.send(WsCommand::Notify { address: WALLET.to_string(), signature: "sigViaFallback".into() }).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap();
+    assert!(matches!(event, StreamMsg::Tx { ref signature, .. } if signature == "sigViaFallback"), "{event:?}");
+    stop.send(true).unwrap();
+    let _ = stream.await;
+}
