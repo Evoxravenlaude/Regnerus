@@ -962,7 +962,7 @@ pub fn label_ask_card(service: &str, deposit: &str, entity: EntityId) -> Card {
 }
 
 /// The result of a grandfunder walk.
-pub fn walk_card(report: &WalkReport, entity: Option<EntityId>, tagged: usize) -> Card {
+pub fn walk_card(report: &WalkReport, entity: Option<EntityId>, tagged: usize, proposed: usize) -> Card {
     let filter = if report.min_lamports == 0 { "volume-weighted flows".to_string() } else { format!("flows of {} and up", sol_text(report.min_lamports)) };
     let title = if report.scan { "🔎 <b>Scan of" } else { "🧭 <b>Trail of" };
     let mut lines = vec![
@@ -988,6 +988,15 @@ pub fn walk_card(report: &WalkReport, entity: Option<EntityId>, tagged: usize) -
         section(&mut lines, "Funded from an exchange");
         for (wallet, exchange, amount) in report.withdrawals.iter().take(10) {
             lines.push(format!("• {} ← {} · {}", addr_link(wallet), esc(exchange), amount_text(*amount)));
+        }
+    }
+    if !report.successors.is_empty() {
+        section(&mut lines, "Wallets it funded first");
+        for (wallet, _, amount) in report.successors.iter().take(10) {
+            lines.push(format!("🆕 {} · {} · its first funds ever", addr_link(wallet), amount_text(*amount)));
+        }
+        if proposed > 0 {
+            lines.push(hint(&format!("{} proposed as {}: successors or the trader's other wallets.", count(proposed, "wallet", "wallets"), if proposed == 1 { "a candidate" } else { "candidates" })));
         }
     }
     if !report.edges.is_empty() {

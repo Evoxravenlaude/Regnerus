@@ -44,6 +44,8 @@ pub struct Sample {
     pub complete: bool,
     /// Calls spent: one for the listing and one per transaction read.
     pub credits: u64,
+    /// The oldest signature listed: the wallet's first ever when `complete`.
+    pub oldest: Option<String>,
 }
 
 impl Sample {
@@ -184,7 +186,7 @@ impl App {
     /// what moved. Transactions older than `since` are not read.
     pub async fn sample_wallet(&self, address: &str, sig_limit: usize, tx_limit: usize, since: Option<i64>, lane: Lane) -> Result<Sample, RpcError> {
         let rows = self.rpc.get_signatures(address, None, sig_limit, lane).await?;
-        let mut sample = Sample { signatures: rows.len(), complete: rows.len() < sig_limit, credits: 1, ..Sample::default() };
+        let mut sample = Sample { signatures: rows.len(), complete: rows.len() < sig_limit, credits: 1, oldest: rows.last().map(|r| r.signature.clone()), ..Sample::default() };
         for row in rows.iter().filter(|r| !r.failed).take(tx_limit) {
             if let (Some(since), Some(at)) = (since, row.block_time)
                 && at < since

@@ -37,6 +37,10 @@ const FLOOR_LAMPORTS: u64 = 10_000_000;
 const FLOOR_USD_RAW: u64 = 1_000_000;
 /// More counterparties than this in one sample of 30 transactions is a service.
 const HUB_COUNTERPARTIES: usize = 20;
+/// A wallet funded first by the target is only taken for a successor once its
+/// funding is this old: a deposit address is swept within minutes, a wallet
+/// can sit untouched.
+const SUCCESSOR_MIN_AGE_S: i64 = 3_600;
 
 /// SOL and dollars (USDC and USDT, both 6 decimals) moved, kept apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -152,6 +156,16 @@ pub struct WalkReport {
     pub edges: Vec<(String, String, Amount, u32)>,
     /// Started by tracking a wallet, not asked for with `/trail`.
     pub scan: bool,
+    /// `(wallet, signature, amount)`: wallets one hop out whose first funds
+    /// ever came from the target. Successors, or the trader's other wallets.
+    pub successors: Vec<(String, String, Amount)>,
+}
+
+/// The first SOL or dollars a sampled wallet ever received, when the
+/// sample holds its whole history.
+fn first_funding(sample: &Sample) -> Option<&super::Flow> {
+    let first = sample.flows.iter().rev().find(|f| f.direction == Direction::In && matches!(f.mint.as_deref(), None | Some(USDC_MINT | USDT_MINT)))?;
+    (sample.complete && sample.oldest.as_deref() == Some(first.signature.as_str())).then_some(first)
 }
 
 impl App {
@@ -186,6 +200,16 @@ impl App {
                 };
                 report.deposits.push(FoundDeposit { address, exchange, hops, senders, personal, unnamed });
                 continue;
+            }
+            // One hop out: a wallet whose very first funds came from the target.
+            if hops == 1
+                && let Some(first) = first_funding(&sample)
+                && first.counterparty == target
+                && first.at.is_some_and(|at| self.now() - at >= SUCCESSOR_MIN_AGE_S)
+            {
+                let mut amount = Amount::default();
+                amount.add(first.mint.as_deref(), first.amount_raw);
+                report.successors.push((address.clone(), first.signature.clone(), amount));
             }
             let flows = shares(&sample);
             if flows.len() > HUB_COUNTERPARTIES {
@@ -237,7 +261,7 @@ impl App {
 
         // Tag what was found, when the target belongs to an entity.
         let entity = self.store.wallet(target).await?.filter(|w| w.state == WalletState::Linked).and_then(|w| w.entity_id);
-        let mut tagged = 0;
+        let (mut tagged, mut proposed) = (0, 0);
         if let Some(entity) = entity {
             for found in &report.deposits {
                 if self.store.deposit(&found.address).await?.is_some() {
@@ -281,12 +305,21 @@ impl App {
                     }
                 }
             }
+            for (wallet, signature, amount) in &report.successors {
+                if self.store.wallet(wallet).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(entity)) {
+                    continue;
+                }
+                let details = json!({ "funder": target, "lamports": amount.lamports, "usd_raw": amount.usd_raw, "via": "walk" });
+                if self.add_evidence(wallet, entity, kind::DIRECT_FUNDING, None, vec![signature.clone()], details, Unique::Key(signature.clone())).await?.is_some() {
+                    proposed += 1;
+                }
+            }
             if tagged > 0 {
                 self.refresh.notify_one();
             }
         }
         if let Some(chat) = job.payload.get("chat").and_then(Value::as_i64) {
-            self.notifier.notify(chat, &cards::walk_card(&report, entity, tagged)).await;
+            self.notifier.notify(chat, &cards::walk_card(&report, entity, tagged, proposed)).await;
         }
         self.store.put_doc("walk", target, &json!({ "at": self.now(), "visited": report.visited, "credits": report.credits, "deposits": report.deposits.iter().map(|d| json!({ "address": d.address, "exchange": d.exchange, "hops": d.hops, "senders": d.senders.len() })).collect::<Vec<_>>() }), self.now()).await?;
         Ok(JobEnd::Done)

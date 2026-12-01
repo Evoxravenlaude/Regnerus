@@ -551,17 +551,21 @@ async fn the_walk_follows_the_largest_flows_to_an_exchange_and_tags_what_it_find
     assert_eq!(h.store.wallet(&co_sender).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
     // The address two hops out is a lead: its senders get evidence, not a link.
     assert_eq!(h.store.deposit(&far_deposit).await.unwrap().unwrap().status, DepositStatus::Pending);
-    for lead in [&relay, &other_sender] {
-        let wallet = h.store.wallet(lead).await.unwrap().unwrap();
-        assert_eq!((wallet.state, wallet.score), (WalletState::Seen, 35), "{lead}");
-    }
+    let stranger = h.store.wallet(&other_sender).await.unwrap().unwrap();
+    assert_eq!((stranger.state, stranger.score), (WalletState::Seen, 35));
+    // The relay's very first funds came from the target, and it paid into that
+    // address: two funding signals, a link by score (cards only until calibrated).
+    let relayed = h.store.wallet(&relay).await.unwrap().unwrap();
+    assert_eq!((relayed.state, relayed.score, relayed.linked_by), (WalletState::Linked, 80, Some(LinkedBy::Score)));
+    let kinds: Vec<String> = h.store.evidence_of_wallet(&relay).await.unwrap().into_iter().filter(|e| !e.voided).map(|e| e.kind).collect();
+    assert!(kinds.iter().any(|k| k == kind::DIRECT_FUNDING) && kinds.iter().any(|k| k == kind::SHARED_SINK), "{kinds:?}");
     use regnerus::chain::solana::stream::AddressSource;
     let watched = h.app.addresses().await;
     assert!(watched.contains(&near_deposit) && !watched.contains(&far_deposit));
 
     // The same walk on a wallet no entity owns reports, and tags nothing.
     h.tg.clear();
-    h.say(FRIEND, &format!("/trail {relay}")).await;
+    h.say(FRIEND, &format!("/trail {other_sender}")).await;
     h.work().await;
     assert!(h.tg.last_to(FRIEND).contains("not linked to an entity, so nothing was tagged"), "{}", h.tg.last_to(FRIEND));
     assert!(h.say(FRIEND, &format!("/trail {}", hot())).await[0].contains("labelled as a service"));
@@ -764,6 +768,35 @@ async fn naming_a_service_promotes_each_pending_deposit_for_its_own_entity() {
         let wallet = h.store.wallet(linked).await.unwrap().unwrap();
         assert_eq!((wallet.entity_id, wallet.linked_by), (Some(entity), Some(LinkedBy::Proof)), "{linked}");
     }
+}
+
+#[tokio::test]
+async fn a_scan_proposes_the_fresh_wallets_the_target_funded_first() {
+    let h = harness();
+    h.say(ADMIN, &format!("/track {WALLET} me")).await;
+    h.advance(30);
+    h.work().await;
+    // The live case: 0.25 SOL to an address that has done nothing since.
+    let (fresh, used, recent) = (addr(85), addr(86), addr(87));
+    h.rpc.transfer(WALLET, &fresh, SOL / 4, "sigSeedFresh", T0 - 8_000);
+    // An address that already had money from someone else is not a successor.
+    h.rpc.transfer(&addr(88), &used, SOL, "sigUsedBefore", T0 - 9_500);
+    h.rpc.transfer(WALLET, &used, SOL / 4, "sigToUsed", T0 - 7_900);
+    // Funded minutes ago and untouched: it could still be a deposit waiting to be swept.
+    h.rpc.transfer(WALLET, &recent, SOL / 4, "sigTooRecent", T0 - 600);
+    h.tg.clear();
+
+    h.say(ADMIN, &format!("/trail {WALLET}")).await;
+    h.work().await;
+    let wallet = h.store.wallet(&fresh).await.unwrap().unwrap();
+    assert_eq!((wallet.state, wallet.score, wallet.entity_id), (WalletState::Candidate, 45, Some(1)));
+    let rows = h.store.evidence_of_wallet(&fresh).await.unwrap();
+    assert_eq!((kinds_of(&rows), rows[0].signatures.clone()), (vec![(kind::DIRECT_FUNDING, 45)], vec!["sigSeedFresh".to_string()]));
+    for other in [&used, &recent] {
+        assert!(h.store.wallet(other).await.unwrap().is_none_or(|w| w.state == WalletState::Seen && w.score == 0), "{other}");
+    }
+    let card = h.inbox(ADMIN);
+    assert!(card.contains("Wallets it funded first") && card.contains(&regnerus::util::short(&fresh)), "{card}");
 }
 
 #[tokio::test]
