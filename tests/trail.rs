@@ -835,11 +835,7 @@ async fn a_scan_proposes_the_wallets_the_target_funded_first_once_they_move() {
     assert_eq!(h.store.wallet(&fresh).await.unwrap(), None);
     let card = h.inbox(ADMIN);
     for part in ["Wallets it funded first", &regnerus::util::short(&mover), "Funded first, untouched", &regnerus::util::short(&fresh), "watching"] {
-        assert!(
-            card.contains(part),
-            "missing {part:?} in:
-{card}"
-        );
+        assert!(card.contains(part), "missing {part:?} in:\n{card}");
     }
     // When it finally moves money on, it is proposed.
     h.rpc.transfer(&fresh, &addr(90), SOL / 8, "sigFreshSpends", T0 + 1_000);

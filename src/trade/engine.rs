@@ -39,6 +39,15 @@ impl From<VenueError> for CloseError {
     }
 }
 
+/// What a held share must fetch over its cost before a break-even exit:
+/// swap fees and slippage, both ways (1%).
+const BREAKEVEN_MARGIN: f64 = 0.01;
+
+/// What the tokens still held cost, in lamports.
+fn remaining_cost(position: &Position) -> u64 {
+    (position.entry_lamports as u128 * position.tokens_left as u128 / position.tokens_raw.max(1) as u128) as u64
+}
+
 impl App {
     fn account_lock(&self, account: AccountId) -> Arc<tokio::sync::Mutex<()>> {
         self.account_locks.lock().entry(account).or_default().clone()
@@ -55,11 +64,15 @@ impl App {
 
     /// Tells a user why a buy was not copied. The same reason for the same
     /// entity is given once an hour, not on every buy.
-    async fn hold(&self, account: AccountId, entity: EntityId, why: &str) {
+    /// Tells a follower a buy was not copied, once an hour per reason: the
+    /// reason, the token, its entry market cap and what the leader bought.
+    async fn hold(&self, account: AccountId, entity: EntityId, why: &str, signal: Option<&Signal>, market_cap: Option<u64>) {
         let key = format!("hold:{account}:{entity}:{why}:{}", self.now() / 3_600);
-        if self.processed.lock().insert(key) {
-            self.tell(account, format!("Not copied: {why}.")).await;
+        if account == SHADOW_ACCOUNT || !self.processed.lock().insert(key) {
+            return;
         }
+        let label = self.store.entity(entity).await.ok().flatten().map(|e| e.label).unwrap_or_default();
+        self.notifier.notify(account, &cards::skip_card(entity, &label, why, signal, market_cap)).await;
     }
 
     async fn tell(&self, account: AccountId, text: String) {
@@ -100,6 +113,7 @@ impl App {
             live_enabled: self.settings.is_live(),
             has_wallet: self.trading_wallet(account.id).await.is_some(),
             killed: self.killed().await,
+            ..Facts::default()
         })
     }
 
@@ -119,17 +133,32 @@ impl App {
                     if self.settings.shadow_lamports > 0 && !stale {
                         self.open_copy(SHADOW_ACCOUNT, PositionMode::Shadow, self.settings.shadow_lamports, signal, None, None).await;
                     }
+                    // Read once per signal, and only when some follower needs it.
+                    let mut market_cap: Option<Option<u64>> = None;
                     for (account, mode) in self.followers(entity.id).await? {
                         if mode != FollowMode::Auto {
                             continue;
                         }
                         let settings = self.trade_settings(account.id).await;
-                        let facts = self.facts_for(&account, &settings, entity, wallet, signal).await?;
+                        let task = self.copy_task(account.id, entity.id).await;
+                        let mut facts = self.facts_for(&account, &settings, entity, wallet, signal).await?;
+                        let fixed = facts.size_override.unwrap_or(settings.size_lamports);
+                        facts.size = Some(self.size_for(account.id, &settings, &task, fixed, entity.id, signal).await);
+                        facts.min_mc_usd = task.min_mc_usd;
+                        if task.min_mc_usd.is_some() && market_cap.is_none() {
+                            market_cap = Some(self.market_cap_usd(signal).await);
+                        }
+                        facts.market_cap_usd = market_cap.flatten();
                         match decide(&account, &settings, entity, &facts) {
                             Decision::Skip(_) => {}
-                            Decision::Hold(why) => self.hold(account.id, entity.id, &why).await,
+                            Decision::Hold(why) => {
+                                if market_cap.is_none() {
+                                    market_cap = Some(self.market_cap_usd(signal).await);
+                                }
+                                self.hold(account.id, entity.id, &why, Some(signal), market_cap.flatten()).await
+                            }
                             // A buy found late (after an outage, say) is copied at a price that is gone.
-                            Decision::Copy { .. } if stale => self.hold(account.id, entity.id, "the buy was found too late to copy at its price").await,
+                            Decision::Copy { .. } if stale => self.hold(account.id, entity.id, "the buy was found too late to copy at its price", Some(signal), market_cap.flatten()).await,
                             Decision::Copy { lamports, live } => {
                                 let mode = if live { PositionMode::Live } else { PositionMode::Paper };
                                 self.open_copy(account.id, mode, lamports, signal, settings.slippage_bps, Some(&settings)).await;
@@ -142,17 +171,56 @@ impl App {
             }
             Side::Buy => {}
             Side::Sell => {
-                // The copy sells the same fraction of what it holds.
+                // Each copy does what its task says with the same fraction of what it holds.
                 let held = self.held_before(entity.id, &trade.mint, &trade.signature).await?;
                 let fraction = sell_fraction(trade.token_amount_raw, held);
                 for position in self.store.open_positions().await? {
                     if position.entity_id == entity.id && position.mint == trade.mint && position.status == PositionStatus::Open {
-                        self.close_copy(position.id, fraction, "source_exit").await;
+                        self.follow_sell(&position, fraction).await;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// What one copy does when the leader sells `fraction` of its holding.
+    async fn follow_sell(self: &Arc<Self>, position: &Position, fraction: f64) {
+        // The bot's own paper copy measures the entity as it trades: always mirrored.
+        let mode = if position.account == SHADOW_ACCOUNT { CopyMode::Mirror } else { self.copy_task(position.account, position.entity_id).await.mode.0 };
+        match mode {
+            CopyMode::Buys => {}
+            CopyMode::Mirror => self.close_copy(position.id, fraction, "source_exit").await,
+            CopyMode::HoldDown | CopyMode::Breakeven => {
+                // A copy that cannot be valued is mirrored: it must never be stuck.
+                let Some((value, cost)) = self.remaining_value(position).await.filter(|(value, cost)| value < cost) else {
+                    self.close_copy(position.id, fraction, "source_exit").await;
+                    return;
+                };
+                let down = ((cost - value) as f64 / cost.max(1) as f64 * 100.0).round() as u64;
+                let then = if mode == CopyMode::Breakeven {
+                    let key = position.id.to_string();
+                    let before = self.store.doc("breakeven", &key).await.ok().flatten().and_then(|d| d.get("fraction").and_then(Value::as_f64)).unwrap_or(0.0);
+                    let pending = 1.0 - (1.0 - before) * (1.0 - fraction);
+                    let _ = self.store.put_doc("breakeven", &key, &json!({ "fraction": pending }), self.now()).await;
+                    "that share is sold once the price is back to what you paid, fees included"
+                } else {
+                    "you decide when to sell"
+                };
+                self.tell(position.account, format!("⏸️ Holding #{} · E#{}: the leader sold {:.0}% but your copy is down {down}%; {then}.", position.id, position.entity_id, fraction * 100.0)).await;
+            }
+        }
+    }
+
+    /// What the rest of a copy would fetch now, and what it cost, in lamports.
+    async fn remaining_value(&self, position: &Position) -> Option<(u64, u64)> {
+        let venue = self.venue()?;
+        if position.tokens_left == 0 || position.tokens_raw == 0 {
+            return None;
+        }
+        let request = OrderRequest { input_mint: position.mint.clone(), output_mint: WSOL_MINT.to_string(), amount: position.tokens_left, taker: None, slippage_bps: None };
+        let value = venue.order(&request).await.ok()?.out_amount;
+        Some((value, remaining_cost(position)))
     }
 
     /// Opens one copy of a signal for one account and tells the account how it went.
@@ -173,11 +241,11 @@ impl App {
             let open = mine.iter().filter(|p| p.is_open()).count();
             let spent: u64 = mine.iter().filter(|p| p.opened_at >= today && p.status != PositionStatus::Failed).map(|p| p.entry_lamports).sum();
             if settings.max_open.is_some_and(|max| open >= max as usize) {
-                self.hold(account, signal.entity_id, &format!("you already have {open} open positions (your limit is {})", settings.max_open.unwrap_or(0))).await;
+                self.hold(account, signal.entity_id, &format!("you already have {open} open positions (your limit is {})", settings.max_open.unwrap_or(0)), Some(signal), None).await;
                 return None;
             }
             if settings.daily_cap_lamports.is_some_and(|cap| spent.saturating_add(lamports) > cap) {
-                self.hold(account, signal.entity_id, "today's copy budget is used up").await;
+                self.hold(account, signal.entity_id, "today's copy budget is used up", Some(signal), None).await;
                 return None;
             }
         }
@@ -419,6 +487,17 @@ impl App {
                             price
                         }
                     };
+                    // A share held for break-even is sold once it fetches its cost plus fees.
+                    let key = position.id.to_string();
+                    if let Some(price) = price
+                        && let Ok(Some(held)) = self.store.doc("breakeven", &key).await
+                        && let Some(fraction) = held.get("fraction").and_then(Value::as_f64)
+                        && position.tokens_left as f64 * price >= remaining_cost(&position) as f64 * (1.0 + BREAKEVEN_MARGIN)
+                    {
+                        let _ = self.store.delete_doc("breakeven", &key).await;
+                        self.close_copy(position.id, fraction, "breakeven").await;
+                        continue;
+                    }
                     let value = price.map(|price| (position.tokens_left as f64 * price) as u64 + position.exit_lamports);
                     match decide_exit(&rules, position.entry_lamports, value, position.opened_at, now) {
                         Some("max_hold") => self.close_copy(position.id, 1.0, "max_hold").await,

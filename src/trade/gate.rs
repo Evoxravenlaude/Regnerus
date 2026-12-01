@@ -11,6 +11,42 @@ pub const MAX_IMPACT_PCT: f64 = 10.0;
 pub const MAX_CLUSTER_BPS: u64 = 3_000;
 /// Proofs the calibration table must hold before a score-linked wallet may trigger a copy.
 pub const PROOFS_TO_TRUST_SCORE: i64 = 30;
+/// Percent and weighted copies stop here unless the task sets its own cap (1 SOL).
+pub const DEFAULT_MAX_COPY_LAMPORTS: u64 = 1_000_000_000;
+/// A copy smaller than this is not worth its fees (0.001 SOL).
+pub const MIN_COPY_LAMPORTS: u64 = 1_000_000;
+
+/// How much one copy spends, in lamports. `leader` is what the leader spent,
+/// in SOL terms; `leader_after` what the leader's portfolio holds after the
+/// buy; `yours` what the follower's portfolio holds. `Err` says why the copy
+/// is skipped.
+pub fn size_copy(sizing: Sizing, max: Option<u64>, leader: Option<u64>, leader_after: Option<u64>, yours: Option<u64>) -> Result<u64, String> {
+    let lamports = match sizing {
+        Sizing::Fixed { lamports } => {
+            return Ok(match max {
+                Some(max) => lamports.min(max),
+                None => lamports,
+            });
+        }
+        Sizing::Percent { bps } => {
+            let leader = leader.ok_or("the leader's buy could not be valued")?;
+            (leader as u128 * bps as u128 / 10_000) as u64
+        }
+        Sizing::Weighted { multiplier_pct } => {
+            let leader = leader.ok_or("the leader's buy could not be valued")?;
+            let after = leader_after.ok_or("the leader's portfolio could not be valued")?;
+            let yours = yours.filter(|y| *y > 0).ok_or("your portfolio could not be valued")?;
+            // The share of their portfolio the leader put in, before the buy.
+            let before = after.saturating_add(leader).max(1);
+            (yours as u128 * leader as u128 * multiplier_pct as u128 / (before as u128 * 100)) as u64
+        }
+    };
+    let lamports = lamports.min(max.unwrap_or(DEFAULT_MAX_COPY_LAMPORTS));
+    if lamports < MIN_COPY_LAMPORTS {
+        return Err("the copy would be under 0.001 SOL".into());
+    }
+    Ok(lamports)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -42,6 +78,13 @@ pub struct Facts {
     pub live_enabled: bool,
     pub has_wallet: bool,
     pub killed: bool,
+    /// The copy's size from the follow's task; `Err` says why it is skipped.
+    /// `None`: `size_override`, else the user's size.
+    pub size: Option<Result<u64, String>>,
+    /// The task's minimum market cap, in dollars.
+    pub min_mc_usd: Option<u64>,
+    /// The token's market cap at the leader's price, in dollars, when known.
+    pub market_cap_usd: Option<u64>,
 }
 
 /// One user, one signal. Ported from Yeks's `decide`.
@@ -69,10 +112,22 @@ pub fn decide(account: &Account, settings: &TradeSettings, entity: &Entity, fact
     {
         return Decision::Skip("below the minimum size");
     }
+    // Filters the user set themselves skip quietly; they asked for exactly that.
+    if let Some(min) = facts.min_mc_usd {
+        match facts.market_cap_usd {
+            Some(cap) if cap < min => return Decision::Skip("under the minimum market cap"),
+            None => return Decision::Hold("the token's market cap could not be read, and this copy has a minimum".into()),
+            Some(_) => {}
+        }
+    }
     if settings.require_consensus && facts.consensus < settings.min_entities.max(2) as usize {
         return Decision::Hold(format!("waiting for consensus: {} of {} entities so far", facts.consensus, settings.min_entities.max(2)));
     }
-    let lamports = facts.size_override.unwrap_or(settings.size_lamports);
+    let lamports = match &facts.size {
+        Some(Ok(lamports)) => *lamports,
+        Some(Err(why)) => return Decision::Hold(why.clone()),
+        None => facts.size_override.unwrap_or(settings.size_lamports),
+    };
     if lamports == 0 {
         return Decision::Skip("size is zero");
     }

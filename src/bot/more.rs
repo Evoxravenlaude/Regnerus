@@ -72,6 +72,7 @@ impl App {
                 Ok(cards::settings_card(&settings, self.settings.is_live(), self.trading_wallet(account.id).await.as_ref()))
             }
             "/set" => self.cmd_set(account, args).await,
+            "/copy" => self.cmd_copy(account, args).await,
             "/live" => {
                 let mut settings = self.trade_settings(account.id).await;
                 settings.live = match args.first().map(|a| a.to_ascii_lowercase()).as_deref() {
@@ -195,7 +196,7 @@ impl App {
     }
 
     async fn cmd_set(self: &Arc<Self>, account: &Account, args: &[&str]) -> StoreResult<Card> {
-        let usage = "Usage: <code>/set KEY VALUE</code>. Keys: size, tp, sl, hold, maxopen, daily, minsource, slippage, entities, window, consensus. /settings shows them all.";
+        let usage = "Usage: <code>/set KEY VALUE</code>. Keys: size, tp, sl, hold, maxopen, daily, minsource, slippage, entities, window, consensus, bankroll. /settings shows them all.";
         let (Some(key), Some(value)) = (args.first().map(|k| k.to_ascii_lowercase()), args.get(1).map(|v| v.to_ascii_lowercase())) else { return Ok(Card::text(usage)) };
         let mut settings = self.trade_settings(account.id).await;
         let off = matches!(value.as_str(), "off" | "none" | "0");
@@ -212,6 +213,8 @@ impl App {
             "entities" => whole.filter(|v| (2..=20).contains(v)).map(|v| settings.min_entities = v).is_some(),
             "window" => whole.filter(|v| (1..=1_440).contains(v)).map(|v| settings.window_min = v).is_some(),
             "consensus" => matches!(value.as_str(), "on" | "off").then(|| settings.require_consensus = value == "on").is_some(),
+            // What a paper portfolio is worth, for portfolio-weighted copies.
+            "bankroll" => lamports_of(&value).filter(|l| *l <= 100_000_000_000_000).map(|l| settings.bankroll_lamports = l).is_some(),
             _ => false,
         };
         if !ok {
@@ -219,6 +222,56 @@ impl App {
         }
         self.save_settings(account.id, &settings).await?;
         Ok(cards::settings_card(&settings, self.settings.is_live(), self.trading_wallet(account.id).await.as_ref()))
+    }
+
+    /// `/copy ID` shows one followed entity's copy settings; `/copy ID KEY VALUE` sets one.
+    async fn cmd_copy(self: &Arc<Self>, account: &Account, args: &[&str]) -> StoreResult<Card> {
+        let usage =
+            "Usage: <code>/copy ID</code>, or <code>/copy ID KEY VALUE</code> with size SOL, pct 1-1000, weight 0.1x-10x, max SOL or off, mode buys|mirror|hold|breakeven, mincap 100k or off, reset.";
+        let Some(id) = args.first().and_then(|a| entity_id_of(a)) else { return Ok(Card::text(usage)) };
+        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no entity E#{id}."))) };
+        let mut task = self.copy_task(account.id, id).await;
+        if let Some(key) = args.get(1).map(|k| k.to_ascii_lowercase()) {
+            let value = args.get(2).map(|v| v.to_ascii_lowercase()).unwrap_or_default();
+            let off = matches!(value.as_str(), "off" | "none");
+            let ok = match key.as_str() {
+                "size" => lamports_of(&value).filter(|l| (1..=100_000_000_000).contains(l)).map(|lamports| task.sizing = Some(Sizing::Fixed { lamports })).is_some(),
+                "pct" => {
+                    value.trim_end_matches('%').parse::<f64>().ok().filter(|p| *p > 0.0 && *p <= 1_000.0).map(|p| task.sizing = Some(Sizing::Percent { bps: (p * 100.0).round() as u32 })).is_some()
+                }
+                "weight" => value
+                    .trim_end_matches('x')
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|w| (0.1..=10.0).contains(w))
+                    .map(|w| task.sizing = Some(Sizing::Weighted { multiplier_pct: (w * 100.0).round() as u32 }))
+                    .is_some(),
+                "max" if off => {
+                    task.max_lamports = None;
+                    true
+                }
+                "max" => lamports_of(&value).filter(|l| *l > 0).map(|l| task.max_lamports = Some(l)).is_some(),
+                "mode" => CopyMode::parse(&value).map(|mode| task.mode = CopyModeSetting(mode)).is_some(),
+                "mincap" if off => {
+                    task.min_mc_usd = None;
+                    true
+                }
+                "mincap" => crate::trade::task::parse_usd(&value).filter(|v| *v > 0).map(|v| task.min_mc_usd = Some(v)).is_some(),
+                "reset" => {
+                    task = CopyTask::default();
+                    true
+                }
+                _ => false,
+            };
+            if !ok {
+                return Ok(Card::text(usage));
+            }
+            self.set_copy_task(account.id, id, &task).await?;
+        }
+        let settings = self.trade_settings(account.id).await;
+        let follow = self.follow_mode(account.id, id).await?;
+        let fixed = self.store.doc("follow_size", &format!("{}:{id}", account.id)).await?.and_then(|v| v.as_u64()).unwrap_or(settings.size_lamports);
+        Ok(cards::copy_task_card(&entity, &task, fixed, &settings, follow, self.settings.is_live()))
     }
 
     async fn cmd_wallets(self: &Arc<Self>, account: &Account) -> StoreResult<Card> {
@@ -324,6 +377,15 @@ impl App {
             ["b", id] => match id.parse::<i64>() {
                 Ok(id) => done(self.do_copy(account, id).await),
                 Err(_) => ("Unknown signal.".to_string(), None, false),
+            },
+            // Copy settings: opened from a skip card or an entity, a mode set in place.
+            ["cp", id] => match entity_id_of(id) {
+                Some(id) => (String::new(), Some(self.run_command(account, &format!("/copy {id}")).await), false),
+                None => ("Unknown entity.".to_string(), None, false),
+            },
+            ["cm", id, mode] => match entity_id_of(id) {
+                Some(id) => (String::new(), Some(self.run_command(account, &format!("/copy {id} mode {mode}")).await), true),
+                None => ("Unknown entity.".to_string(), None, false),
             },
             // The exchange behind a held deposit address, picked from its question.
             ["lx" | "ln", ..] if !account.is_admin => ("Only an admin can name an exchange.".to_string(), None, false),

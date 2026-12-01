@@ -229,6 +229,29 @@ fn the_gate_copies_only_when_every_condition_holds() {
 }
 
 #[test]
+fn a_copy_is_sized_by_its_mode_and_capped() {
+    use regnerus::trade::gate::size_copy;
+    const SOL: u64 = 1_000_000_000;
+    // Fixed: the same every time, whatever the leader spent.
+    assert_eq!(size_copy(Sizing::Fixed { lamports: 50_000_000 }, None, Some(100 * SOL), None, None), Ok(50_000_000));
+    // Percent of the leader's buy.
+    assert_eq!(size_copy(Sizing::Percent { bps: 5_000 }, None, Some(101_000_000), None, None), Ok(50_500_000));
+    assert!(size_copy(Sizing::Percent { bps: 5_000 }, None, None, None, None).unwrap_err().contains("the leader's buy could not be valued"));
+    // Unset, percent and weighted copies stop at 1 SOL; a set cap wins.
+    assert_eq!(size_copy(Sizing::Percent { bps: 1_000 }, None, Some(100 * SOL), None, None), Ok(SOL));
+    assert_eq!(size_copy(Sizing::Percent { bps: 1_000 }, Some(2 * SOL), Some(100 * SOL), None, None), Ok(2 * SOL));
+    // Weighted: the leader spent a tenth of their portfolio (1 of 10 SOL, 9 left after the buy).
+    assert_eq!(size_copy(Sizing::Weighted { multiplier_pct: 100 }, None, Some(SOL), Some(9 * SOL), Some(SOL)), Ok(SOL / 10));
+    assert_eq!(size_copy(Sizing::Weighted { multiplier_pct: 50 }, None, Some(SOL), Some(9 * SOL), Some(SOL)), Ok(SOL / 20));
+    assert_eq!(size_copy(Sizing::Weighted { multiplier_pct: 200 }, None, Some(SOL), Some(9 * SOL), Some(4 * SOL)), Ok(8 * SOL / 10));
+    assert!(size_copy(Sizing::Weighted { multiplier_pct: 100 }, None, Some(SOL), None, Some(SOL)).unwrap_err().contains("the leader's portfolio could not be valued"));
+    assert!(size_copy(Sizing::Weighted { multiplier_pct: 100 }, None, Some(SOL), Some(9 * SOL), Some(0)).unwrap_err().contains("your portfolio could not be valued"));
+    assert!(size_copy(Sizing::Weighted { multiplier_pct: 100 }, None, Some(SOL), Some(9 * SOL), None).unwrap_err().contains("your portfolio could not be valued"));
+    // Too small to be worth the fees.
+    assert!(size_copy(Sizing::Percent { bps: 1 }, None, Some(SOL), None, None).unwrap_err().contains("under 0.001 SOL"));
+}
+
+#[test]
 fn the_screen_refuses_tokens_that_can_be_frozen_taxed_or_inflated() {
     let clean = MintFacts { exists: true, decimals: 6, ..MintFacts::default() };
     assert_eq!(screen(&clean, 0.4, None), Ok(()));
@@ -351,6 +374,167 @@ async fn an_entity_buy_is_copied_on_paper_and_its_sells_are_mirrored_by_fraction
     assert!(h.say(FRIEND, "/positions").await[0].contains("No open positions"));
 }
 
+/// $200 a SOL, and a supply of a billion tokens of 6 decimals.
+fn priced(h: &Harness, venue: &FakeVenue) {
+    venue.price(USDC, 5.0);
+    h.rpc.raw.lock().insert(format!("getTokenSupply:{MEME_MINT}"), json!({ "value": { "amount": "1000000000000000", "decimals": 6 } }));
+}
+
+#[tokio::test]
+async fn a_copy_task_sizes_copies_by_the_leaders_buy_or_portfolio() {
+    // A share of the leader's buy: the fixture's leader spent 0.101 SOL.
+    let (h, _venue) = trading(&[]).await;
+    h.app.set_copy_task(FRIEND, 1, &CopyTask { sizing: Some(Sizing::Percent { bps: 5_000 }), ..CopyTask::default() }).await.unwrap();
+    h.see(WALLET, &fixture("pump_buy")).await;
+    assert_eq!(positions(&h, FRIEND).await[0].entry_lamports, 50_500_000);
+
+    // Portfolio-weighted on paper: the leader holds 0.909 SOL after a 0.101 SOL
+    // buy, so it put in a tenth of its portfolio; a 2 SOL bankroll copies 0.2 SOL.
+    let (h, _venue) = trading(&[]).await;
+    h.say(FRIEND, "/set bankroll 2").await;
+    h.rpc.raw.lock().insert(format!("getBalance:{WALLET}"), json!({ "value": 909_000_000u64 }));
+    h.app.set_copy_task(FRIEND, 1, &CopyTask { sizing: Some(Sizing::Weighted { multiplier_pct: 100 }), ..CopyTask::default() }).await.unwrap();
+    h.see(WALLET, &fixture("pump_buy")).await;
+    assert_eq!(positions(&h, FRIEND).await[0].entry_lamports, 200_000_000);
+
+    // An empty bankroll cannot be weighted: skipped and said so, as Dawn does,
+    // with the token's entry market cap and what the leader bought.
+    let (h, venue) = trading(&[]).await;
+    priced(&h, &venue);
+    h.say(FRIEND, "/set bankroll 0").await;
+    h.app.set_copy_task(FRIEND, 1, &CopyTask { sizing: Some(Sizing::Weighted { multiplier_pct: 100 }), ..CopyTask::default() }).await.unwrap();
+    h.see(WALLET, &fixture("pump_buy")).await;
+    assert!(positions(&h, FRIEND).await.is_empty());
+    let inbox = h.inbox(FRIEND);
+    for part in ["Copy skipped", "Reason: your portfolio could not be valued", "Entry MC: <b>$5.8K</b>", "Leader bought: <b>0.101 SOL</b>"] {
+        assert!(inbox.contains(part), "missing {part:?} in:\n{inbox}");
+    }
+}
+
+#[tokio::test]
+async fn a_minimum_market_cap_skips_quietly_and_lets_bigger_tokens_through() {
+    // At the leader's price the token is worth about $5.8K.
+    let (h, venue) = trading(&[]).await;
+    priced(&h, &venue);
+    h.app.set_copy_task(FRIEND, 1, &CopyTask { min_mc_usd: Some(100_000), ..CopyTask::default() }).await.unwrap();
+    h.see(WALLET, &fixture("pump_buy")).await;
+    assert!(positions(&h, FRIEND).await.is_empty());
+    assert!(
+        !h.inbox(FRIEND).contains("Copy skipped"),
+        "a filter the user set skips quietly:
+{}",
+        h.inbox(FRIEND)
+    );
+
+    let (h, venue) = trading(&[]).await;
+    priced(&h, &venue);
+    h.app.set_copy_task(FRIEND, 1, &CopyTask { min_mc_usd: Some(5_000), ..CopyTask::default() }).await.unwrap();
+    h.see(WALLET, &fixture("pump_buy")).await;
+    assert_eq!(positions(&h, FRIEND).await.len(), 1);
+}
+
+/// E#1 copied on auto with this mode, holding twice what it bought so a
+/// later sell of `BOUGHT` is half its holding. Returns the copy's tokens.
+async fn copied_with(mode: CopyMode) -> (Harness, Arc<FakeVenue>, u64) {
+    let (h, venue) = trading(&[]).await;
+    h.app.set_copy_task(FRIEND, 1, &CopyTask { mode: CopyModeSetting(mode), ..CopyTask::default() }).await.unwrap();
+    h.see(WALLET, &fixture("pump_buy")).await;
+    h.advance(5);
+    h.see(WALLET, &as_wallet("pump_buy", WALLET, "sigSecondFill", T0 + 5)).await;
+    let tokens = positions(&h, FRIEND).await[0].tokens_raw;
+    h.tg.clear();
+    (h, venue, tokens)
+}
+
+#[tokio::test]
+async fn what_to_copy_decides_what_a_leaders_sell_does_to_the_copy() {
+    // Buys only: the leader's sells leave the copy alone.
+    let (h, venue, tokens) = copied_with(CopyMode::Buys).await;
+    venue.price(MEME_MINT, PRICE * 1.5);
+    h.advance(120);
+    h.see(WALLET, &entity_sell("sigSellHalf", BOUGHT, T0 + 125)).await;
+    assert_eq!(positions(&h, FRIEND).await[0].tokens_left, tokens);
+    assert_eq!(
+        positions(&h, SHADOW_ACCOUNT).await[0].tokens_left,
+        positions(&h, SHADOW_ACCOUNT).await[0].tokens_raw / 2 + positions(&h, SHADOW_ACCOUNT).await[0].tokens_raw % 2,
+        "the bot's own paper copy always mirrors"
+    );
+
+    // Hold when down: a sell that would close at a loss is not mirrored, and the user is told...
+    let (h, venue, tokens) = copied_with(CopyMode::HoldDown).await;
+    venue.price(MEME_MINT, PRICE * 0.5);
+    h.advance(120);
+    h.see(WALLET, &entity_sell("sigSellAtLoss", BOUGHT, T0 + 125)).await;
+    assert_eq!(positions(&h, FRIEND).await[0].tokens_left, tokens);
+    assert!(h.inbox(FRIEND).contains("Holding") && h.inbox(FRIEND).contains("your copy is down 50%"), "{}", h.inbox(FRIEND));
+    // ...and one in profit is.
+    venue.price(MEME_MINT, PRICE * 1.5);
+    h.advance(60);
+    h.see(WALLET, &entity_sell("sigSellInProfit", BOUGHT / 2, T0 + 185)).await;
+    assert!(positions(&h, FRIEND).await[0].tokens_left < tokens);
+
+    // Break-even: the held share is sold once the price is back to cost plus 1%.
+    let (h, venue, tokens) = copied_with(CopyMode::Breakeven).await;
+    venue.price(MEME_MINT, PRICE * 0.5);
+    h.advance(120);
+    h.see(WALLET, &entity_sell("sigSellAtLoss", BOUGHT, T0 + 125)).await;
+    assert_eq!(positions(&h, FRIEND).await[0].tokens_left, tokens);
+    venue.price(MEME_MINT, PRICE * 1.005);
+    h.app.monitor_positions().await;
+    assert_eq!(positions(&h, FRIEND).await[0].tokens_left, tokens, "not yet: fees are not covered at +0.5%");
+    venue.price(MEME_MINT, PRICE * 1.02);
+    h.app.monitor_positions().await;
+    let after = &positions(&h, FRIEND).await[0];
+    assert_eq!((after.status, after.tokens_left), (PositionStatus::Open, tokens - tokens / 2), "the half the leader sold, and no more");
+    assert!(h.inbox(FRIEND).contains("Break-even"), "{}", h.inbox(FRIEND));
+    h.app.monitor_positions().await;
+    assert_eq!(positions(&h, FRIEND).await[0].tokens_left, tokens - tokens / 2, "sold once");
+}
+
+#[tokio::test]
+async fn copy_settings_are_set_per_entity_by_command_and_by_button() {
+    let (h, _venue) = trading(&[]).await;
+    let card = h.say(FRIEND, "/copy 1").await.join("\n");
+    for part in ["Copy settings · E#1 whale", "Fixed 0.05 SOL", "buys and sells", "Min market cap: off"] {
+        assert!(card.contains(part), "missing {part:?} in:\n{card}");
+    }
+    let task = |h: &Harness| {
+        let app = h.app.clone();
+        async move { app.copy_task(FRIEND, 1).await }
+    };
+
+    assert!(h.say(FRIEND, "/copy 1 pct 50").await.join("\n").contains("50% of the leader's buy, at most 1 SOL"));
+    assert_eq!(task(&h).await.sizing, Some(Sizing::Percent { bps: 5_000 }));
+    assert!(h.say(FRIEND, "/copy 1 weight 1.5x").await.join("\n").contains("Portfolio weighted 1.50x"));
+    assert_eq!(task(&h).await.sizing, Some(Sizing::Weighted { multiplier_pct: 150 }));
+    assert!(h.say(FRIEND, "/copy 1 max 0.3").await.join("\n").contains("at most 0.3 SOL"));
+    assert!(h.say(FRIEND, "/copy 1 mincap 100k").await.join("\n").contains("Min market cap: $100.0K"));
+    assert!(h.say(FRIEND, "/copy 1 mode breakeven").await.join("\n").contains("hold while down, then exit at break-even"));
+    assert_eq!(
+        task(&h).await,
+        CopyTask { sizing: Some(Sizing::Weighted { multiplier_pct: 150 }), max_lamports: Some(300_000_000), mode: CopyModeSetting(CopyMode::Breakeven), min_mc_usd: Some(100_000) }
+    );
+    assert!(h.say(FRIEND, "/copy 1 size 0.2").await.join("\n").contains("Fixed 0.2 SOL"));
+    assert!(h.say(FRIEND, "/copy 1 mincap off").await.join("\n").contains("Min market cap: off"));
+
+    // Buttons: a mode is a tap, a size is a tap and a typed number.
+    h.press(FRIEND, "cm:1:buys", 700).await;
+    assert_eq!(task(&h).await.mode, CopyModeSetting(CopyMode::Buys));
+    assert!(h.tg.edits().last().unwrap().2.contains("buys only"));
+    h.press(FRIEND, "cq:1:pct", 700).await;
+    assert!(h.tg.edits().last().unwrap().2.contains("Share of the leader's buy"));
+    h.say(FRIEND, "25").await;
+    assert_eq!(task(&h).await.sizing, Some(Sizing::Percent { bps: 2_500 }));
+
+    // Nonsense is refused, and the entity must exist.
+    assert!(h.say(FRIEND, "/copy 1 pct lots").await[0].contains("Usage"));
+    assert!(h.say(FRIEND, "/copy 1 mode yolo").await[0].contains("Usage"));
+    assert!(h.say(FRIEND, "/copy 9").await[0].contains("no entity E#9"));
+    // The entity screen opens it for an entity on auto.
+    h.say(FRIEND, "/entity 1").await;
+    assert!(h.tg.last_buttons(FRIEND).contains(&("⚙️ Copy settings".to_string(), "cp:1".to_string())), "{:?}", h.tg.last_buttons(FRIEND));
+}
+
 #[tokio::test]
 async fn a_hold_is_explained_and_caps_the_stop_switch_and_standing_are_respected() {
     let (h, venue) = trading(&[]).await;
@@ -364,7 +548,7 @@ async fn a_hold_is_explained_and_caps_the_stop_switch_and_standing_are_respected
     h.tg.clear();
     h.see(WALLET, &fixture("t22_buy")).await;
     assert_eq!(positions(&h, FRIEND).await.len(), 1);
-    assert!(h.inbox(FRIEND).contains("Not copied: you already have 1 open positions (your limit is 1)."), "{}", h.inbox(FRIEND));
+    assert!(h.inbox(FRIEND).contains("Copy skipped") && h.inbox(FRIEND).contains("Reason: you already have 1 open positions (your limit is 1)"), "{}", h.inbox(FRIEND));
     assert_eq!(positions(&h, SHADOW_ACCOUNT).await.len(), 2, "the shadow copy has no caps");
 
     // The admin's stop switch.
@@ -394,12 +578,16 @@ async fn a_buy_found_late_is_a_card_and_not_a_copy_and_a_reason_is_given_once() 
     h.advance(600);
     h.see(WALLET, &fixture("pump_buy")).await;
     assert!(h.inbox(FRIEND).contains("<b>BUY</b> · <b>E#1 whale</b>"), "the card still goes out");
-    assert!(h.inbox(FRIEND).contains("Not copied: the buy was found too late to copy at its price."), "{}", h.inbox(FRIEND));
+    assert!(
+        h.inbox(FRIEND).contains("Copy skipped") && h.inbox(FRIEND).contains("Reason: the buy was found too late to copy at its price") && h.inbox(FRIEND).contains("Leader bought: <b>0.101 SOL</b>"),
+        "{}",
+        h.inbox(FRIEND)
+    );
     assert!(h.store.open_positions().await.unwrap().is_empty(), "no copy, and no shadow copy at a price that is gone");
     // The same reason for the same entity is not repeated on the next late buy.
     h.tg.clear();
     h.see(WALLET, &as_wallet("t22_buy", WALLET, "sigAlsoLate", T0 + 20)).await;
-    assert!(h.inbox(FRIEND).contains("<b>BUY</b>") && !h.inbox(FRIEND).contains("Not copied"), "{}", h.inbox(FRIEND));
+    assert!(h.inbox(FRIEND).contains("<b>BUY</b>") && !h.inbox(FRIEND).contains("Copy skipped"), "{}", h.inbox(FRIEND));
 }
 
 #[tokio::test]
@@ -819,7 +1007,7 @@ async fn a_side_wallet_selling_into_the_entitys_buy_flags_it_as_bait() {
     h.advance(900);
     h.see(WALLET, &as_wallet("pump_buy", WALLET, "sigAfterBait", T0 + 1_200)).await;
     assert_eq!(positions(&h, FRIEND).await.len(), before);
-    assert!(h.inbox(FRIEND).contains("Not copied: this entity is flagged as bait"), "{}", h.inbox(FRIEND));
+    assert!(h.inbox(FRIEND).contains("Reason: this entity is flagged as bait"), "{}", h.inbox(FRIEND));
     // Told once, not on every sell.
     h.tg.clear();
     h.see(WALLET_2, &as_wallet("jup_sell", WALLET_2, "sigSideSell2", T0 + 1_300)).await;

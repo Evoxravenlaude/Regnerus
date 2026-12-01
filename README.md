@@ -47,6 +47,14 @@ The jobs behind those signals:
 
 **Copies, on paper first.** Every entity buy is copied by the bot itself on paper (a "shadow" copy) at the price it could have got when it saw the buy. An entity becomes **copyable** only when those shadow copies pass: 10 or more closed, a positive result, a median hold of 90 seconds or more, under 20% of sells being tokens it never bought, and no bait flag. Followers on `auto` copy a copyable entity's buys with their own size, caps and exit rules; its sells are mirrored by the same fraction. A wallet tied to an entity that sells minutes after the entity bought flags the entity as **bait** and stops auto-copy.
 
+**Copy settings per entity** (`/copy ID`, or ⚙️ Copy settings on the entity screen and on every skip card), laid over your `/settings`:
+
+- **Size:** a fixed amount; a share of the leader's buy (`/copy 3 pct 10`; a leader paying in USDC is converted at the SOL price); or portfolio-weighted (`/copy 3 weight 1`): the leader's buy as a share of its SOL, USDC and USDT across the entity's linked wallets, applied to your trading wallet, or to a paper bankroll (`/set bankroll 2`) on paper. Percent and weighted copies stop at 1 SOL unless you set `max`.
+- **What to copy:** buys only; buys and sells (the leader's sells mirrored by fraction, the default); hold when down (a sell that would close your copy at a loss is held, and you are told); or break-even (the held share is sold once it fetches its cost plus 1%). Stop loss and max hold still apply.
+- **Minimum market cap** (`/copy 3 mincap 100k`), at the leader's price, in dollars.
+
+Prices come from the swap venue's own quotes, held for a minute. A buy that is not copied is reported on a skip card, like Dawn's: the reason, the token, its entry market cap and what the leader bought, once an hour per reason. Filters you set yourself (minimum leader buy, minimum market cap) skip quietly.
+
 **Trades live only when told twice.** Real orders need `EXECUTION_LIVE_MODE=true` *and* `EXECUTION_LIVE_ACK=I_UNDERSTAND_THIS_MOVES_REAL_FUNDS` on the server, and `/live on` plus a trading wallet for the user. Until then everything is paper. A live order is a Jupiter Swap V2 `/order` transaction that the bot vets (one signer, ours; allowlisted programs; no approvals or authority changes; SOL out bounded by the order), signs and hands back through `/execute`.
 
 **Asks a model only about the grey band.** A candidate scoring 50 to 69 is sent, as a case file of addresses, numbers and fixed categories, to a reviewer (Claude over the Messages API). Its verdict is one more row of evidence. It cannot link a wallet with no funding signal, a link it carried sends cards only, and every review is stored and graded against proof later. With no key set, the bot runs on its heuristics alone.
@@ -85,6 +93,7 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 | `/trail ADDRESS [days] [min SOL]` | Grandfunder walk |
 | `/map MINT` | Holder map of a token |
 | `/follow ID off`, `cards` or `auto [SOL]` | Cards only, or copy its buys, optionally at a size of its own |
+| `/copy ID`, `/copy ID KEY VALUE` | One entity's copy settings: `size`, `pct`, `weight`, `max`, `mode` (buys, mirror, hold, breakeven), `mincap`, `reset` |
 | `/settings`, `/set KEY VALUE`, `/live on` or `off` | Size, take profit, stop loss, max hold, caps, slippage, consensus; paper or live. Each setting is a button showing its value: tap it and send any value `/set` takes |
 | `/positions`, `/close ID`, `/pnl`, `/paper` | Open copies, closing one, results, and paper results by entity |
 | `/wallets`, `/newwallet`, `/usewallet NAME` | Your trading wallets (also 👛 Wallets on the home screen) |
@@ -143,7 +152,7 @@ src/
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   197 tests
+tests/                   202 tests
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.

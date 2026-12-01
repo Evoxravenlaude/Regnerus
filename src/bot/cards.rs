@@ -350,7 +350,12 @@ pub fn entity_card(entity: &Entity, wallets: &[Wallet], follow: FollowMode, trad
     };
     row.push(Button::callback("Refresh", format!("r:{}", entity.id)));
     let more = vec![Button::callback("« Entities", "m:entities"), Button::callback("🧾 Paper results", "m:paper")];
-    Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![row, more] }
+    let mut keyboard = vec![row];
+    if follow == FollowMode::Auto {
+        keyboard.push(vec![Button::callback("⚙️ Copy settings", format!("cp:{}", entity.id))]);
+    }
+    keyboard.push(more);
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
 }
 
 fn wallets_short(n: usize) -> String {
@@ -695,6 +700,15 @@ pub fn prompt_text(key: &str) -> Option<(&'static str, &'static str, &'static st
         "wallet" => ("🔍 Look up a wallet", "Send the address.", "tools"),
         "trail" => ("🧭 Trail to an exchange", "Send <code>ADDRESS [days] [min SOL]</code>.", "tools"),
         "map" => ("🫧 Holder map", "Send the token's mint address.", "tools"),
+        // A copy setting typed after its button: the key carries the entity and the field.
+        key if key.starts_with("copy:") => match key.rsplit(':').next() {
+            Some("size") => ("💲 Fixed size", "Send the SOL to spend on every copy, like <code>0.1</code>.", "home"),
+            Some("pct") => ("📈 Share of the leader's buy", "Send a percent, like <code>10</code> for a tenth of what they spend.", "home"),
+            Some("weight") => ("⚖️ Portfolio weighted", "Send a multiplier, like <code>1</code> to match their share of portfolio, <code>0.5</code> for half.", "home"),
+            Some("max") => ("🔝 Most per copy", "Send SOL, like <code>0.5</code>, or <code>off</code>.", "home"),
+            Some("mincap") => ("💎 Minimum market cap", "Send dollars, like <code>100k</code> or <code>1m</code>, or <code>off</code>.", "home"),
+            _ => return None,
+        },
         // Naming an exchange from a deposit-address question: the key carries the hot wallet.
         key if key.starts_with("exname:") => ("🏦 Name the exchange", "Send the exchange's name, like <code>Bitvavo</code>.", "home"),
         _ => return None,
@@ -732,6 +746,7 @@ pub fn help_card(is_admin: bool) -> Card {
         String::new(),
         "<b>Copying</b>".to_string(),
         "<code>/follow ID off</code>, <code>cards</code> or <code>auto [SOL]</code>".to_string(),
+        "<code>/copy ID</code> one entity's copy settings: size, what to copy, filters".to_string(),
         "<code>/settings</code> · <code>/set KEY VALUE</code> · <code>/live on</code> or <code>off</code>".to_string(),
         "<code>/positions</code> · <code>/close ID</code> · <code>/pnl</code> · <code>/paper</code>".to_string(),
         "<code>/wallets</code> · <code>/newwallet</code> · <code>/usewallet NAME</code>".to_string(),
@@ -1102,6 +1117,74 @@ fn pnl_text(position: &Position) -> String {
     format!("{} ({pct:+.1}%)", signed_sol(pnl))
 }
 
+/// One followed entity's copy settings (its "task"), with a button per choice.
+pub fn copy_task_card(entity: &Entity, task: &CopyTask, fixed: u64, settings: &TradeSettings, follow: FollowMode, server_live: bool) -> Card {
+    let cap = |default: bool| match (task.max_lamports, default) {
+        (Some(max), _) => format!(", at most {}", sol_text(max)),
+        (None, true) => format!(", at most {}", sol_text(crate::trade::gate::DEFAULT_MAX_COPY_LAMPORTS)),
+        (None, false) => String::new(),
+    };
+    let live = settings.live && server_live;
+    let size = match task.sizing {
+        None => format!("Fixed {}{}", sol_text(fixed), cap(false)),
+        Some(Sizing::Fixed { lamports }) => format!("Fixed {}{}", sol_text(lamports), cap(false)),
+        Some(Sizing::Percent { bps }) => format!("{}% of the leader's buy{}", fmt_units(bps as u64, 2, 2), cap(true)),
+        Some(Sizing::Weighted { multiplier_pct }) => format!(
+            "Portfolio weighted {:.2}x{} · yours: {}",
+            multiplier_pct as f64 / 100.0,
+            cap(true),
+            if live { "your trading wallet".to_string() } else { format!("a {} paper bankroll (/set bankroll)", sol_text(settings.bankroll_lamports)) }
+        ),
+    };
+    let following = match follow {
+        FollowMode::Auto => format!("auto-copy · {}", if live { "live" } else { "paper" }),
+        FollowMode::Cards => "cards only: these settings apply once you turn on Auto-copy".to_string(),
+        FollowMode::Off => "not followed".to_string(),
+    };
+    let lines = [
+        format!("⚙️ <b>Copy settings · E#{} {}</b>", entity.id, esc(&entity.label)),
+        hint(&following),
+        String::new(),
+        "<b>Size</b>".to_string(),
+        format!("└ {size}"),
+        "<b>What to copy</b>".to_string(),
+        format!("└ {}", task.mode.0.describe()),
+        "<b>Filters</b>".to_string(),
+        format!("└ Min market cap: {}", task.min_mc_usd.map(crate::trade::task::usd_short).unwrap_or_else(|| "off".to_string())),
+        String::new(),
+        hint("Stop loss, take profit, max hold and slippage are your /settings, for every entity. Every wallet proven to be this trader's is copied with these settings."),
+    ];
+    let id = entity.id;
+    let mark = |mode: CopyMode, text: &str| if task.mode.0 == mode { format!("✓ {text}") } else { text.to_string() };
+    let keyboard = vec![
+        vec![Button::callback("💲 Fixed", format!("cq:{id}:size")), Button::callback("📈 % of leader", format!("cq:{id}:pct")), Button::callback("⚖️ Weighted", format!("cq:{id}:weight"))],
+        vec![Button::callback(mark(CopyMode::Buys, "Buys only"), format!("cm:{id}:buys")), Button::callback(mark(CopyMode::Mirror, "Buys + Sells"), format!("cm:{id}:mirror"))],
+        vec![Button::callback(mark(CopyMode::HoldDown, "Hold when down"), format!("cm:{id}:hold")), Button::callback(mark(CopyMode::Breakeven, "Break-even exit"), format!("cm:{id}:breakeven"))],
+        vec![Button::callback("🔝 Max per copy", format!("cq:{id}:max")), Button::callback("💎 Min market cap", format!("cq:{id}:mincap"))],
+        vec![Button::callback(format!("« E#{id}"), format!("e:{id}"))],
+    ];
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+/// What the leader spent on a signal: `0.101 SOL` or `$16.75`.
+fn spent_text(signal: &Signal) -> String {
+    match signal.quote {
+        Quote::Sol => format!("{} SOL", fmt_units(signal.quote_amount_raw, 9, 4)),
+        Quote::Usdc | Quote::Usdt => usd_text(signal.quote_amount_raw),
+    }
+}
+
+/// A buy the follower's copy left alone, and why.
+pub fn skip_card(entity: EntityId, label: &str, why: &str, signal: Option<&Signal>, market_cap: Option<u64>) -> Card {
+    let mut lines = vec![format!("⏭️ <b>Copy skipped</b> · E#{entity} {}", esc(label)), format!("├ Reason: {}", esc(why))];
+    if let Some(signal) = signal {
+        let cap = market_cap.map(|c| format!(" · Entry MC: <b>{}</b>", crate::trade::task::usd_short(c))).unwrap_or_default();
+        lines.push(format!("└ {}{cap} · Leader bought: <b>{}</b> · {}", mint_link(&signal.mint), spent_text(signal), fmt_compact(signal.token_amount_raw, signal.decimals)));
+    }
+    let keyboard = vec![vec![Button::callback("⚙️ Copy settings", format!("cp:{entity}")), Button::callback(format!("E#{entity}"), format!("e:{entity}"))]];
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
 /// What happened to a copy when it was opened.
 pub fn copy_card(position: &Position) -> Card {
     let token = mint_link(&position.mint);
@@ -1136,6 +1219,7 @@ fn reason_text(reason: &str) -> &'static str {
         "stop_loss" => "🛑 Stop loss",
         "max_hold" => "⏰ Max hold",
         "source_exit" => "🚪 The entity sold",
+        "breakeven" => "⚖️ Break-even: the share held while down",
         "manual" => "✂️ Closed by you",
         _ => "✂️ Closed",
     }
@@ -1339,6 +1423,7 @@ pub fn setting_now(settings: &TradeSettings, key: &str) -> Option<String> {
         "slippage" => settings.slippage_bps.map(|b| format!("{b} bps")).unwrap_or_else(|| "auto".to_string()),
         "entities" => settings.min_entities.max(2).to_string(),
         "window" => format!("{} min", settings.window_min.max(1)),
+        "bankroll" => sol_text(settings.bankroll_lamports),
         _ => return None,
     })
 }

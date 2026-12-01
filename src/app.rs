@@ -98,6 +98,10 @@ pub struct App {
     brain: parking_lot::RwLock<Option<Arc<dyn crate::brain::ChatModel>>>,
     /// Conversations held in memory, by account; cleared when idle.
     pub(crate) sessions: crate::brain::agent::Sessions,
+    /// Dollars per SOL and when it was quoted.
+    pub(crate) sol_price: Mutex<Option<(i64, f64)>>,
+    /// Leaders' SOL and dollar holdings, in lamports, and when they were read.
+    pub(crate) portfolios: Mutex<HashMap<crate::model::EntityId, (i64, u64)>>,
     /// One trade at a time per account: caps are checked and the position
     /// is written under this lock.
     pub(crate) account_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
@@ -149,6 +153,8 @@ impl App {
             reviewer: parking_lot::RwLock::new(None),
             brain: parking_lot::RwLock::new(None),
             sessions: Mutex::new(HashMap::new()),
+            sol_price: Mutex::new(None),
+            portfolios: Mutex::new(HashMap::new()),
             account_locks: Mutex::new(HashMap::new()),
             exit_hits: Mutex::new(HashMap::new()),
             instance: format!("{}-{}", std::process::id(), now_nanos()),

@@ -5,4 +5,5 @@ pub mod engine;
 pub mod gate;
 pub mod keys;
 pub mod sign;
+pub mod task;
 pub mod venue;

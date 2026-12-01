@@ -377,6 +377,8 @@ pub struct TradeSettings {
     pub window_min: u32,
     /// Real money when the server allows it; paper otherwise.
     pub live: bool,
+    /// What a paper portfolio is worth, for portfolio-weighted copies on paper.
+    pub bankroll_lamports: u64,
 }
 
 impl Default for TradeSettings {
@@ -394,7 +396,67 @@ impl Default for TradeSettings {
             min_entities: 2,
             window_min: 10,
             live: false,
+            bankroll_lamports: 1_000_000_000,
         }
+    }
+}
+
+text_enum!(
+    /// What a copy does when the leader sells.
+    CopyMode {
+        Buys => "buys",
+        Mirror => "mirror",
+        HoldDown => "hold",
+        Breakeven => "breakeven",
+    }
+);
+
+impl CopyMode {
+    pub fn describe(&self) -> &'static str {
+        match self {
+            CopyMode::Buys => "buys only: you decide when to sell",
+            CopyMode::Mirror => "buys and sells: their sells are mirrored by fraction",
+            CopyMode::HoldDown => "buys and sells, but hold while your copy is down",
+            CopyMode::Breakeven => "hold while down, then exit at break-even",
+        }
+    }
+}
+
+/// How a copy is sized.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Sizing {
+    /// The same SOL on every copy.
+    Fixed { lamports: u64 },
+    /// A share of the leader's buy, in basis points (5000 is half).
+    Percent { bps: u32 },
+    /// The leader's buy as a share of their portfolio, applied to yours, times
+    /// a multiplier in percent (100 is 1.00x).
+    Weighted { multiplier_pct: u32 },
+}
+
+/// One user's copy settings for one followed entity (Dawn's "task"),
+/// laid over the user's defaults. Stored as `docs` kind `copytask`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CopyTask {
+    /// `None`: the user's size, or the size set with `/follow ID auto SOL`.
+    pub sizing: Option<Sizing>,
+    /// The most one copy may spend. Unset, percent and weighted copies stop at 1 SOL.
+    pub max_lamports: Option<u64>,
+    pub mode: CopyModeSetting,
+    /// Skip tokens whose market cap at the leader's price is below this, in dollars.
+    pub min_mc_usd: Option<u64>,
+}
+
+/// `CopyMode` with a default for stored tasks that predate it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CopyModeSetting(pub CopyMode);
+
+impl Default for CopyModeSetting {
+    fn default() -> Self {
+        CopyModeSetting(CopyMode::Mirror)
     }
 }
 

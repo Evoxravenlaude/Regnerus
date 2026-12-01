@@ -316,6 +316,11 @@ impl App {
                 "track" => self.run_command(account, text).await,
                 "find" => self.find_entities(account, text).await.unwrap_or_else(problem),
                 key if key.starts_with("exname:") => self.run_command(account, &format!("/label {} cex_hot {}", &key["exname:".len()..], text.trim())).await,
+                key if key.starts_with("copy:") => {
+                    let mut parts = key["copy:".len()..].splitn(2, ':');
+                    let (id, field) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                    self.run_command(account, &format!("/copy {id} {field} {}", text.trim())).await
+                }
                 other => self.run_command(account, &format!("/{other} {}", text.trim())).await,
             };
             cards::with_nav(reply, back, None)
@@ -487,7 +492,7 @@ impl App {
         Ok(cards::entities_card(&found, 0, Some(query)))
     }
 
-    async fn follow_mode(&self, account: AccountId, entity: EntityId) -> StoreResult<FollowMode> {
+    pub(crate) async fn follow_mode(&self, account: AccountId, entity: EntityId) -> StoreResult<FollowMode> {
         Ok(self.store.follows_of_account(account).await?.into_iter().find(|f| f.entity_id == entity).map(|f| f.mode).unwrap_or(FollowMode::Off))
     }
 
@@ -893,6 +898,17 @@ impl App {
                     self.expire_prompt_later(&account, id);
                     let now = cards::setting_now(&self.trade_settings(account.id).await, key);
                     (String::new(), Some(cards::prompt_card(key, now.as_deref(), None)), true)
+                }
+                _ => ("Unknown button.".to_string(), None, false),
+            },
+            // A copy setting's button: the value is typed next.
+            ["cq", id, field] => match (cards::prompt_text(&format!("copy:{id}:{field}")), chat, message_id) {
+                (Some(_), Some(chat), Some(message_id)) => {
+                    let key = format!("copy:{id}:{field}");
+                    let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
+                    self.expire_prompt_later(&account, id);
+                    (String::new(), Some(cards::prompt_card(&key, None, None)), true)
                 }
                 _ => ("Unknown button.".to_string(), None, false),
             },
