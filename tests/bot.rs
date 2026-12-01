@@ -460,13 +460,15 @@ async fn the_home_screen_opens_every_screen_in_place_and_comes_back() {
     let h = harness();
     h.say(ADMIN, &format!("/track {WALLET} whale")).await;
     let home = h.say(ADMIN, "/start").await.remove(0);
-    for part in ["Regnerus", "├ Mode: <b>📄 Paper</b>", "├ Following: <b>1</b> of 1 · on auto <b>0</b>", "└ Candidates: <b>0</b>", "🕒 Updated <code>"] {
+    for part in ["Regnerus", "├ Mode: <b>📄 Paper</b>", "├ Forensics: <b>1</b> entity · <b>0</b> candidates", "└ Copy: <b>0</b> tasks on auto · <b>0</b> open copies", "🕒 Updated <code>"]
+    {
         assert!(home.contains(part), "missing {part:?} in:\n{home}");
     }
     let buttons = h.tg.last_buttons(ADMIN);
-    assert!(buttons.contains(&("📋 Entities (1)".to_string(), "m:entities".to_string())), "counts ride on the labels: {buttons:?}");
-    assert!(buttons.contains(&("⚙️ Copy · Paper".to_string(), "m:settings".to_string())), "{buttons:?}");
-    for screen in ["m:candidates", "m:positions", "m:pnl", "m:wallets", "m:tools", "m:status", "m:pause", "m:admin", "m:home", "m:close"] {
+    // Two doors: forensics and copy trading. Their screens open from inside them.
+    assert!(buttons.contains(&("🔎 Forensics".to_string(), "m:forensics".to_string())), "{buttons:?}");
+    assert!(buttons.contains(&("📈 Copy trading".to_string(), "m:copy".to_string())), "{buttons:?}");
+    for screen in ["m:wallets", "m:status", "m:pause", "m:admin", "m:home", "m:close"] {
         assert!(buttons.iter().any(|(_, data)| data == screen), "no {screen} on the home screen: {buttons:?}");
     }
     let close = h.tg.calls.lock().iter().rev().find(|(m, _)| m == "sendMessage").unwrap().1["reply_markup"]["inline_keyboard"].as_array().unwrap().last().unwrap()[1].clone();

@@ -132,7 +132,7 @@ async fn home_is_a_picture_and_screens_keep_it_as_they_change() {
     let photo = calls(&h, "sendPhoto").pop().expect("home goes as a picture");
     assert!(photo["_file"]["png"].as_bool().unwrap() && photo["_file"]["bytes"].as_u64().unwrap() > 5_000);
     assert!(photo["caption"].as_str().unwrap().contains("Regnerus") && photo["parse_mode"] == "HTML");
-    assert!(photo["reply_markup"]["inline_keyboard"].to_string().contains("m:entities"));
+    assert!(photo["reply_markup"]["inline_keyboard"].to_string().contains("m:forensics"));
     assert!(h.tg.sent_to(ADMIN).is_empty(), "no text copy of it");
     let home = *h.tg.photos.lock().iter().next().unwrap();
 

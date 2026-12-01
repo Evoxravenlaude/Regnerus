@@ -420,6 +420,16 @@ impl CopyMode {
             CopyMode::Breakeven => "hold while down, then exit at break-even",
         }
     }
+
+    /// The button's words.
+    pub fn short(&self) -> &'static str {
+        match self {
+            CopyMode::Buys => "Buys only",
+            CopyMode::Mirror => "Buys + Sells",
+            CopyMode::HoldDown => "Hold when down",
+            CopyMode::Breakeven => "Break-even exit",
+        }
+    }
 }
 
 /// How a copy is sized.

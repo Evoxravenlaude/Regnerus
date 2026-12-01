@@ -47,7 +47,7 @@ The jobs behind those signals:
 
 **Copies, on paper first.** Every entity buy is copied by the bot itself on paper (a "shadow" copy) at the price it could have got when it saw the buy. An entity becomes **copyable** only when those shadow copies pass: 10 or more closed, a positive result, a median hold of 90 seconds or more, under 20% of sells being tokens it never bought, and no bait flag. Followers on `auto` copy a copyable entity's buys with their own size, caps and exit rules; its sells are mirrored by the same fraction. A wallet tied to an entity that sells minutes after the entity bought flags the entity as **bait** and stops auto-copy.
 
-**Copy settings per entity** (`/copy ID`, or ⚙️ Copy settings on the entity screen and on every skip card), laid over your `/settings`:
+**Copy settings per entity**, laid over your `/settings`: set up with **➕ Follow a trader** under 📈 Copy trading, changed on the task page or with `/copy ID` (also ⚙️ Copy settings on the entity screen and on every skip card):
 
 - **Size:** a fixed amount; a share of the leader's buy (`/copy 3 pct 10`; a leader paying in USDC is converted at the SOL price); or portfolio-weighted (`/copy 3 weight 1`): the leader's buy as a share of its SOL, USDC and USDT across the entity's linked wallets, applied to your trading wallet, or to a paper bankroll (`/set bankroll 2`) on paper. Percent and weighted copies stop at 1 SOL unless you set `max`.
 - **What to copy:** buys only; buys and sells (the leader's sells mirrored by fraction, the default); hold when down (a sell that would close your copy at a loss is held, and you are told); or break-even (the held share is sold once it fetches its cost plus 1%). Stop loss and max hold still apply.
@@ -86,7 +86,7 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 
 | Command | What it does |
 | --- | --- |
-| `/start` | Home: mode, follows, open copies and candidates, with the sections as buttons (counts on the labels), Tools, Status, Admin, Refresh and Close. Screens open in place with « Back to where they came from; long lists page ten at a time with Find. `/help` lists every command |
+| `/start` | Home: mode, what forensics and copying hold, and two doors. **🔎 Forensics**: entities, candidates, track, look up, trail, holder map, find, and Ask (the brain). **📈 Copy trading**: your tasks, **➕ Follow a trader** (five steps and a review, after Dawn: trader, kind of size, amount, what to copy, minimum market cap), positions, results, defaults. Each task has its own page: status, size, results, Pause or Resume, Settings, Target wallets, Activity, Delete. Wallets, Status and Pause sit under the doors; Admin for admins. Screens open in place with « Back to where they came from; long lists page ten at a time with Find. `/help` lists every command |
 | a bare address, or `/track ADDRESS label` | Track a wallet as a new entity; its funder is looked up |
 | `/entities`, `/entity ID`, `/wallet ADDRESS` | What is tracked; one entity with its wallets and deposit addresses; a wallet's case file |
 | `/candidates` | Wallets waiting for a decision |
@@ -152,7 +152,7 @@ src/
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   202 tests
+tests/                   205 tests
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.

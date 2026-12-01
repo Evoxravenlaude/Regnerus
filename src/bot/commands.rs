@@ -299,7 +299,11 @@ impl App {
             self.prompts.lock().remove(&account.id);
             return;
         };
-        let card = if back == "settings" {
+        let card = if prompt.key.starts_with("wz:") {
+            // The wizard carries on from a typed amount.
+            self.prompts.lock().remove(&account.id);
+            self.wizard_typed(account, &prompt.key["wz:".len()..], text).await
+        } else if back == "settings" {
             let reply = self.run_command(account, &format!("/set {} {}", prompt.key, text.trim())).await;
             if reply.text.starts_with("Usage") {
                 let now = cards::setting_now(&self.trade_settings(account.id).await, &prompt.key);
@@ -315,6 +319,8 @@ impl App {
             let reply = match prompt.key.as_str() {
                 "track" => self.run_command(account, text).await,
                 "find" => self.find_entities(account, text).await.unwrap_or_else(problem),
+                // Ask: the text goes to the brain as any free text would.
+                "ask" => self.run_command(account, text).await,
                 key if key.starts_with("exname:") => self.run_command(account, &format!("/label {} cex_hot {}", &key["exname:".len()..], text.trim())).await,
                 key if key.starts_with("copy:") => {
                     let mut parts = key["copy:".len()..].splitn(2, ':');
@@ -439,6 +445,8 @@ impl App {
         };
         let (toast, card) = match name {
             "home" => (String::new(), self.home(account).await.ok()),
+            "forensics" => (String::new(), self.forensics_section().await.ok().map(|card| cards::with_nav(card, "home", Some("forensics")))),
+            "copy" => (String::new(), self.copy_section(account).await.ok().map(|card| cards::with_nav(card, "home", Some("copy")))),
             "wallets" => (String::new(), self.wallets_panel(account).await.ok()),
             "tools" => (String::new(), Some(cards::with_nav(cards::tools_card(), "home", None))),
             "status" => {
@@ -901,6 +909,20 @@ impl App {
                 }
                 _ => ("Unknown button.".to_string(), None, false),
             },
+            // The "Follow a trader" wizard: Custom asks for a typed amount.
+            ["wz", "q", field] => match (cards::prompt_text(&format!("wz:{field}")), chat, message_id) {
+                (Some(_), Some(chat), Some(message_id)) => {
+                    let key = format!("wz:{field}");
+                    let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
+                    self.expire_prompt_later(&account, id);
+                    (String::new(), Some(cards::prompt_card(&key, None, None)), true)
+                }
+                _ => ("Unknown button.".to_string(), None, false),
+            },
+            ["wz", rest @ ..] => self.wizard_callback(&account, rest).await,
+            // A copy task's page and its buttons.
+            ["tk" | "tp" | "ta" | "td", ..] => self.task_callback(&account, &parts).await,
             // A copy setting's button: the value is typed next.
             ["cq", id, field] => match (cards::prompt_text(&format!("copy:{id}:{field}")), chat, message_id) {
                 (Some(_), Some(chat), Some(message_id)) => {

@@ -612,11 +612,11 @@ pub fn home_card(view: &HomeView) -> Card {
         "📄 Paper"
     };
     let mut lines = vec![head("🛡", "Regnerus")];
+    let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
     lines.extend(tree(vec![
         format!("Mode: <b>{mode}</b>"),
-        format!("Following: <b>{}</b> of {} · on auto <b>{}</b>", view.following, view.entities, view.auto),
-        format!("Open copies: <b>{}</b>", view.open),
-        format!("Candidates: <b>{}</b>", view.candidates),
+        format!("Forensics: <b>{}</b> {} · <b>{}</b> {}", view.entities, plural(view.entities, "entity", "entities"), view.candidates, plural(view.candidates, "candidate", "candidates")),
+        format!("Copy: <b>{}</b> {} on auto · <b>{}</b> open {}", view.auto, plural(view.auto, "task", "tasks"), view.open, plural(view.open, "copy", "copies")),
     ]));
     if view.paused {
         lines.push("⏸ Paused: no cards or copies until you resume.".to_string());
@@ -629,12 +629,9 @@ pub fn home_card(view: &HomeView) -> Card {
     lines.push(updated(view.now));
 
     let nav = |text: String, screen: &str| Button::callback(text, format!("m:{screen}"));
-    let copy_mode = if view.live { "Live" } else { "Paper" };
     let mut keyboard = vec![
-        vec![nav(counted("📋 Entities", view.entities), "entities"), nav(counted("🟡 Candidates", view.candidates), "candidates")],
-        vec![nav(counted("📂 Positions", view.open), "positions"), nav("📊 Results".into(), "pnl")],
-        vec![nav(format!("⚙️ Copy · {copy_mode}"), "settings"), nav("👛 Wallets".into(), "wallets")],
-        vec![nav("🔎 Tools".into(), "tools"), nav("🩺 Status".into(), "status"), if view.paused { nav("▶️ Resume".into(), "resume") } else { nav("⏸ Pause".into(), "pause") }],
+        vec![nav("🔎 Forensics".into(), "forensics"), nav("📈 Copy trading".into(), "copy")],
+        vec![nav("👛 Wallets".into(), "wallets"), nav("🩺 Status".into(), "status"), if view.paused { nav("▶️ Resume".into(), "resume") } else { nav("⏸ Pause".into(), "pause") }],
     ];
     if view.is_admin {
         keyboard.push(vec![nav("🛠 Admin".into(), "admin")]);
@@ -700,6 +697,14 @@ pub fn prompt_text(key: &str) -> Option<(&'static str, &'static str, &'static st
         "wallet" => ("🔍 Look up a wallet", "Send the address.", "tools"),
         "trail" => ("🧭 Trail to an exchange", "Send <code>ADDRESS [days] [min SOL]</code>.", "tools"),
         "map" => ("🫧 Holder map", "Send the token's mint address.", "tools"),
+        "ask" => ("🧠 Ask", "Ask anything in plain words, like <code>who funded E#1, and where does it cash out?</code>", "forensics"),
+        // A custom amount in the "Follow a trader" wizard.
+        key if key.starts_with("wz:") => match key.rsplit(':').next() {
+            Some("fixed") => ("💲 Fixed amount", "Send the SOL for every copy, like <code>0.1</code>.", "copy"),
+            Some("pct") => ("📈 % of leader's buy", "Send a percent, like <code>10</code>.", "copy"),
+            Some("weight") => ("⚖️ Portfolio weighted", "Send a multiplier, like <code>1.5</code>.", "copy"),
+            _ => return None,
+        },
         // A copy setting typed after its button: the key carries the entity and the field.
         key if key.starts_with("copy:") => match key.rsplit(':').next() {
             Some("size") => ("💲 Fixed size", "Send the SOL to spend on every copy, like <code>0.1</code>.", "home"),
@@ -1118,14 +1123,15 @@ fn pnl_text(position: &Position) -> String {
 }
 
 /// One followed entity's copy settings (its "task"), with a button per choice.
-pub fn copy_task_card(entity: &Entity, task: &CopyTask, fixed: u64, settings: &TradeSettings, follow: FollowMode, server_live: bool) -> Card {
+/// A task's size in words, with its cap and, for weighted, whose portfolio.
+pub fn size_summary(task: &CopyTask, fixed: u64, settings: &TradeSettings, server_live: bool) -> String {
     let cap = |default: bool| match (task.max_lamports, default) {
         (Some(max), _) => format!(", at most {}", sol_text(max)),
         (None, true) => format!(", at most {}", sol_text(crate::trade::gate::DEFAULT_MAX_COPY_LAMPORTS)),
         (None, false) => String::new(),
     };
     let live = settings.live && server_live;
-    let size = match task.sizing {
+    match task.sizing {
         None => format!("Fixed {}{}", sol_text(fixed), cap(false)),
         Some(Sizing::Fixed { lamports }) => format!("Fixed {}{}", sol_text(lamports), cap(false)),
         Some(Sizing::Percent { bps }) => format!("{}% of the leader's buy{}", fmt_units(bps as u64, 2, 2), cap(true)),
@@ -1135,7 +1141,22 @@ pub fn copy_task_card(entity: &Entity, task: &CopyTask, fixed: u64, settings: &T
             cap(true),
             if live { "your trading wallet".to_string() } else { format!("a {} paper bankroll (/set bankroll)", sol_text(settings.bankroll_lamports)) }
         ),
-    };
+    }
+}
+
+/// A task's size in a few words, for lists.
+fn size_short(task: &CopyTask, fixed: u64) -> String {
+    match task.sizing {
+        None => format!("Fixed {}", sol_text(fixed)),
+        Some(Sizing::Fixed { lamports }) => format!("Fixed {}", sol_text(lamports)),
+        Some(Sizing::Percent { bps }) => format!("{}% of leader", fmt_units(bps as u64, 2, 2)),
+        Some(Sizing::Weighted { multiplier_pct }) => format!("Weighted {:.2}x", multiplier_pct as f64 / 100.0),
+    }
+}
+
+pub fn copy_task_card(entity: &Entity, task: &CopyTask, fixed: u64, settings: &TradeSettings, follow: FollowMode, server_live: bool) -> Card {
+    let live = settings.live && server_live;
+    let size = size_summary(task, fixed, settings, server_live);
     let following = match follow {
         FollowMode::Auto => format!("auto-copy · {}", if live { "live" } else { "paper" }),
         FollowMode::Cards => "cards only: these settings apply once you turn on Auto-copy".to_string(),
@@ -1164,6 +1185,289 @@ pub fn copy_task_card(entity: &Entity, task: &CopyTask, fixed: u64, settings: &T
         vec![Button::callback(format!("« E#{id}"), format!("e:{id}"))],
     ];
     Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+// ---- sections: forensics, copy trading, the wizard, a task's page ----
+
+pub struct ForensicsView {
+    pub entities: usize,
+    pub candidates: usize,
+    pub tripwires: usize,
+    /// Deposit addresses held until their exchange is named.
+    pub unnamed: usize,
+    pub brain: bool,
+}
+
+/// Forensics: everything about who is who.
+pub fn forensics_card(view: &ForensicsView) -> Card {
+    let mut lines = vec![head("🔎", "Forensics"), hint("Paste a wallet to track it, or ask anything in plain words.")];
+    lines.extend(tree(vec![
+        format!("Entities: <b>{}</b> · Candidates: <b>{}</b>", view.entities, view.candidates),
+        format!("Deposit addresses: <b>{}</b> tripwires · <b>{}</b> waiting for a name", view.tripwires, view.unnamed),
+    ]));
+    let ask = |text: &str, key: &str| Button::callback(text, format!("p:{key}"));
+    let nav = |text: String, screen: &str| Button::callback(text, format!("m:{screen}"));
+    let mut last = vec![ask("🔎 Find an entity", "find")];
+    if view.brain {
+        last.push(ask("🧠 Ask", "ask"));
+    }
+    let keyboard = vec![
+        vec![nav(counted("📋 Entities", view.entities), "entities"), nav(counted("🟡 Candidates", view.candidates), "candidates")],
+        vec![ask("➕ Track a wallet", "track"), ask("🔍 Look up a wallet", "wallet")],
+        vec![ask("🧭 Trail to an exchange", "trail"), ask("🫧 Holder map", "map")],
+        last,
+    ];
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+/// One copy task in the Copy trading list.
+pub struct TaskRow {
+    pub entity: Entity,
+    pub follow: FollowMode,
+    pub task: CopyTask,
+    pub fixed: u64,
+}
+
+fn task_dot(follow: FollowMode) -> &'static str {
+    match follow {
+        FollowMode::Auto => "🟢",
+        FollowMode::Cards => "⏸",
+        FollowMode::Off => "⚪",
+    }
+}
+
+/// Copy trading: Dawn's Copytrade home, with the user's tasks.
+pub fn copy_home_card(rows: &[TaskRow], live: bool, open: usize) -> Card {
+    let auto = rows.iter().filter(|r| r.follow == FollowMode::Auto).count();
+    let mut lines = vec![head("📈", "Copy trading"), format!("Your tasks · <b>{auto}</b> on auto · {}", if live { "live" } else { "paper" })];
+    if rows.is_empty() {
+        lines.push(hint("No tasks yet. Follow a trader below and their next buy is yours too."));
+    } else {
+        lines.extend(tree(rows.iter().map(|r| format!("{} E#{} {} · {} · {}", task_dot(r.follow), r.entity.id, esc(&r.entity.label), size_short(&r.task, r.fixed), r.task.mode.0.short())).collect()));
+    }
+    let nav = |text: String, screen: &str| Button::callback(text, format!("m:{screen}"));
+    let mut keyboard: Vec<Vec<Button>> =
+        rows.iter().take(8).map(|r| vec![Button::callback(format!("{} E#{} {}", task_dot(r.follow), r.entity.id, r.entity.label), format!("tk:{}", r.entity.id))]).collect();
+    keyboard.push(vec![Button::callback("➕ Follow a trader", "wz:start").success()]);
+    keyboard.push(vec![nav(counted("📂 Positions", open), "positions"), nav("📊 Results".into(), "pnl")]);
+    keyboard.push(vec![nav("🧾 Paper results".into(), "paper"), nav(format!("⚙️ Defaults · {}", if live { "Live" } else { "Paper" }), "settings")]);
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+fn wizard_nav(back: Option<u8>) -> Vec<Button> {
+    let mut row = Vec::new();
+    if let Some(step) = back {
+        row.push(Button::callback("« Back", format!("wz:b:{step}")));
+    }
+    row.push(Button::callback("✖ Cancel", "wz:x"));
+    row
+}
+
+/// Step 1: who to copy.
+pub fn wizard_trader_card(entities: &[Entity]) -> Card {
+    let mut lines = vec![head("👤", "Step 1/5 · Trader"), "Who do you want to copy? Each is an entity: every wallet proven to be theirs is copied too.".to_string()];
+    if entities.is_empty() {
+        lines.push(String::new());
+        lines.push(hint("Nobody tracked yet. Paste a wallet to track it, then come back."));
+    } else {
+        lines.push(hint("Not here? Paste their wallet to track it, then come back."));
+    }
+    let mut keyboard: Vec<Vec<Button>> = entities.iter().map(|e| vec![Button::callback(format!("E#{} {}", e.id, e.label), format!("wz:e:{}", e.id))]).collect();
+    keyboard.push(wizard_nav(None));
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+/// Step 2: how copies are sized, with Dawn's worked examples.
+pub fn wizard_kind_card() -> Card {
+    let text = [
+        head("💲", "Step 2/5 · Buy size"),
+        "How should your copies be sized?".to_string(),
+        String::new(),
+        "<b>💲 Fixed amount</b>".to_string(),
+        "The same amount on every copied buy. If you set $50:".to_string(),
+        "• they buy $100 → you buy $50".to_string(),
+        "• they buy $10,000 → you buy $50".to_string(),
+        String::new(),
+        "<b>📈 % of leader's buy</b>".to_string(),
+        "Your buy scales with what the leader spends. If you set 10%:".to_string(),
+        "• they buy $100 → you buy $10".to_string(),
+        "• they buy $10,000 → you buy $1,000".to_string(),
+        String::new(),
+        "<b>⚖️ Portfolio weighted</b>".to_string(),
+        "Your buy scales with your portfolio compared with the leader's. If yours is 10% the size of theirs:".to_string(),
+        "• they buy $100 → you buy $10".to_string(),
+        "• they buy $10,000 → you buy $1,000".to_string(),
+        hint("Amounts are in SOL; the dollars are only the example."),
+    ]
+    .join("\n");
+    let keyboard = vec![
+        vec![Button::callback("💲 Fixed amount", "wz:s:fixed")],
+        vec![Button::callback("📈 % of leader's buy", "wz:s:pct")],
+        vec![Button::callback("⚖️ Portfolio weighted", "wz:s:weight")],
+        wizard_nav(Some(1)),
+    ];
+    Card { ephemeral: false, text, keyboard }
+}
+
+/// Step 3: the amount, as presets or typed.
+pub fn wizard_amount_card(kind: &str, problem: Option<&str>) -> Card {
+    let (title, body, presets): (&str, Vec<&str>, Vec<(&str, &str)>) = match kind {
+        "pct" => (
+            "Step 3/5 · % of leader's buy",
+            vec!["What share of each leader buy do you copy?", "If they spend 2 SOL and you set 10%, you spend 0.2 SOL. A leader paying in USDC is converted at the SOL price."],
+            vec![("5%", "5"), ("10%", "10"), ("25%", "25"), ("50%", "50")],
+        ),
+        "weight" => (
+            "Step 3/5 · Portfolio weighted",
+            vec![
+                "Your buy scales automatically with your portfolio compared with the leader's: if the leader uses 5% of their portfolio, you use 5% of yours.",
+                "Example at 1.00x: leader buys $2,000 from a $40,000 portfolio → you buy $40 from an $800 portfolio.",
+                "0.50x = half · 1.00x = matched · 2.00x = double. On paper your portfolio is your bankroll (/set bankroll).",
+            ],
+            vec![("0.50x", "0.5"), ("1.00x", "1"), ("2.00x", "2")],
+        ),
+        _ => ("Step 3/5 · Fixed amount", vec!["How much SOL on every copied buy?"], vec![("0.05 SOL", "0.05"), ("0.1 SOL", "0.1"), ("0.25 SOL", "0.25"), ("0.5 SOL", "0.5")]),
+    };
+    let mut lines = vec![head("💲", title)];
+    lines.extend(body.iter().map(|b| b.to_string()));
+    if let Some(problem) = problem {
+        lines.push(format!("⚠️ {problem}"));
+    }
+    lines.push(hint("Tap one, or Custom to type your own."));
+    let mut row: Vec<Button> = presets.iter().map(|(label, value)| Button::callback(*label, format!("wz:v:{kind}:{value}"))).collect();
+    row.push(Button::callback("Custom", format!("wz:q:{kind}")));
+    let keyboard = vec![row, wizard_nav(Some(2))];
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+/// Step 4: what a leader's sell does, in Dawn's words.
+pub fn wizard_mode_card() -> Card {
+    let text = [
+        head("⚙️", "Step 4/5 · What to copy"),
+        "Choose what happens after the leader buys.".to_string(),
+        String::new(),
+        "<b>Buys Only</b>".to_string(),
+        "Copy their buys, but you decide when to sell.".to_string(),
+        String::new(),
+        "<b>Buys + Sells</b>".to_string(),
+        "Copy both their buys and sells. If they sell 50% of their position, you sell 50% of yours.".to_string(),
+        String::new(),
+        "<b>🤝 Buys + Sells, Hold When Down</b>".to_string(),
+        "Copy their buys and sells, unless their sell would close your position at a loss. If you're down when they sell, you keep holding and can sell later yourself.".to_string(),
+        String::new(),
+        "<b>🔁 Hold When Down, Exit at Break-even</b>".to_string(),
+        "The same, and once the price recovers to what you paid, fees included, your copy sells the share the leader sold, so you exit at break-even instead of holding on.".to_string(),
+        String::new(),
+        hint("Note: your Stop Loss and Max hold can still sell your position."),
+    ]
+    .join("\n");
+    let keyboard = vec![
+        vec![Button::callback("Buys Only", "wz:m:buys")],
+        vec![Button::callback("Buys + Sells", "wz:m:mirror")],
+        vec![Button::callback("🤝 Buys + Sells, Hold When I'm Down", "wz:m:hold")],
+        vec![Button::callback("🔁 Hold When Down, Exit at Break-even", "wz:m:breakeven")],
+        wizard_nav(Some(3)),
+    ];
+    Card { ephemeral: false, text, keyboard }
+}
+
+/// Step 5: the minimum market cap.
+pub fn wizard_mincap_card() -> Card {
+    let text = [head("💎", "Step 5/5 · Min market cap"), "Skip buys into tokens smaller than this, at the leader's price. Tap one, or skip.".to_string()].join("\n");
+    let keyboard = vec![
+        vec![Button::callback("$50.0K", "wz:c:50000"), Button::callback("$100.0K", "wz:c:100000"), Button::callback("$250.0K", "wz:c:250000"), Button::callback("$1.00M", "wz:c:1000000")],
+        vec![Button::callback("⏭️ Skip · No minimum", "wz:c:0")],
+        wizard_nav(Some(4)),
+    ];
+    Card { ephemeral: false, text, keyboard }
+}
+
+/// The review before a task is created.
+pub fn wizard_review_card(entity: Option<&Entity>, task: &CopyTask, fixed: u64, settings: &TradeSettings, server_live: bool) -> Card {
+    let trader = entity.map(|e| format!("E#{} {}", e.id, esc(&e.label))).unwrap_or_else(|| "not chosen".to_string());
+    let text = [
+        head("🧾", "Review"),
+        String::new(),
+        format!("Trader: <b>{trader}</b>"),
+        format!("Size: <b>{}</b>", size_summary(task, fixed, settings, server_live)),
+        format!("What to copy: <b>{}</b>", task.mode.0.describe()),
+        format!("Min market cap: <b>{}</b>", task.min_mc_usd.map(crate::trade::task::usd_short).unwrap_or_else(|| "off".to_string())),
+        format!("Copies: <b>{}</b>", if settings.live && server_live { "Live" } else { "Paper" }),
+        String::new(),
+        hint("Change anything later on the task page. Stop loss, take profit and max hold are your Defaults."),
+    ]
+    .join("\n");
+    let keyboard = vec![vec![Button::callback("✓ Create task", "wz:go").success()], wizard_nav(Some(5))];
+    Card { ephemeral: false, text, keyboard }
+}
+
+/// What a task has done for the user.
+pub struct TaskStats {
+    pub invested: u64,
+    pub realised: i64,
+    pub copies: usize,
+    pub open: usize,
+}
+
+/// A copy task's page, after Dawn's.
+#[allow(clippy::too_many_arguments)]
+pub fn task_page_card(entity: &Entity, follow: FollowMode, task: &CopyTask, fixed: u64, settings: &TradeSettings, server_live: bool, linked: usize, stats: &TaskStats) -> Card {
+    let status = match follow {
+        FollowMode::Auto => format!("🟢 Running · {}", if settings.live && server_live { "live" } else { "paper" }),
+        FollowMode::Cards => "⏸ Paused: cards keep coming, no copies".to_string(),
+        FollowMode::Off => "⚪ Not following".to_string(),
+    };
+    let lines = [
+        format!("📈 <b>E#{} {}</b>", entity.id, esc(&entity.label)),
+        String::new(),
+        "<b>Status</b>".to_string(),
+        format!("└ {status}"),
+        "<b>Trader</b>".to_string(),
+        format!("└ {} · every wallet proven to be theirs is copied", count(linked, "linked wallet", "linked wallets")),
+        "<b>Size</b>".to_string(),
+        format!("├ {}", size_summary(task, fixed, settings, server_live)),
+        format!("└ What to copy: {}", task.mode.0.describe()),
+        "<b>Filters</b>".to_string(),
+        format!("└ Min market cap: {}", task.min_mc_usd.map(crate::trade::task::usd_short).unwrap_or_else(|| "off".to_string())),
+        "<b>Your performance</b>".to_string(),
+        format!("├ Invested: {}", sol_text(stats.invested)),
+        format!("├ Realised: {}", signed_sol(stats.realised)),
+        format!("└ Copies: {} · {} open", stats.copies, stats.open),
+    ];
+    let id = entity.id;
+    let pause = if follow == FollowMode::Auto { Button::callback("⏸ Pause", format!("tp:{id}:pause")).danger() } else { Button::callback("▶️ Resume", format!("tp:{id}:resume")).success() };
+    let keyboard = vec![
+        vec![pause, Button::callback("⚙️ Settings", format!("cp:{id}"))],
+        vec![Button::callback("🎯 Target wallets", format!("e:{id}")), Button::callback("📋 Activity", format!("ta:{id}"))],
+        vec![Button::callback("🗑 Delete", format!("td:{id}")).danger()],
+        vec![Button::callback("« Copy trading", "m:copy")],
+    ];
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+/// A task's copies, newest first.
+pub fn task_activity_card(entity: EntityId, positions: &[Position]) -> Card {
+    let mut lines = vec![head("📋", &format!("Activity · E#{entity}"))];
+    if positions.is_empty() {
+        lines.push(hint(&format!("No copies of E#{entity} yet.")));
+    }
+    for p in positions {
+        let result = match p.status {
+            PositionStatus::Closed => signed_sol(p.pnl_lamports()),
+            PositionStatus::Failed => "failed".to_string(),
+            _ => "open".to_string(),
+        };
+        lines.push(format!("#{} · {} · {} · in {} · {}", p.id, mint_link(&p.mint), mode_word(p.mode), sol_text(p.entry_lamports), result));
+    }
+    Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![vec![Button::callback("« Task", format!("tk:{entity}"))]] }
+}
+
+/// Asks before a task is deleted.
+pub fn task_delete_card(entity: EntityId) -> Card {
+    let text =
+        [head("🗑", &format!("Delete the task for E#{entity}?")), "Copies of it stop, cards stop, and its settings are removed. Copies already open stay open until their own exits.".to_string()]
+            .join("\n");
+    Card { ephemeral: false, text, keyboard: vec![vec![Button::callback("Yes, delete", format!("td:{entity}:yes")).danger(), Button::callback("« Back", format!("tk:{entity}"))]] }
 }
 
 /// What the leader spent on a signal: `0.101 SOL` or `$16.75`.
