@@ -207,6 +207,12 @@ Begins with a spike, because neither has an official API:
 
 If FOMO handles resolve to several wallets, "same handle" becomes a **declared** evidence kind, starting as a candidate signal (50) until calibration has graded it. pump.fun profiles are one per wallet, so they matter for reused names, avatars or linked socials (habit family), and for discovery (a leaderboard to feed `/track`). Everything here sits behind a `ProfileSource` trait and is off by default.
 
+### 9.1 Spike result (2026-12-01)
+
+- **FOMO trades read correctly.** They are version 1 transactions signed and paid for by FOMO's relayer `AgmLJBMDCqWynYnQiPCuj9ewsNNsBJXyzoUhD9LJzN51` (verified: 1,000 signatures in 3.1 minutes), with the trader's wallet as the second signer and token owner. `classify` credits the trader (a USDC buy on PumpSwap, captured as `tests/fixtures/fomo_buy.json`), and the fingerprint marks the trade app-paid, so the "builds transactions the same way" signal stays off for FOMO users. Each trade pays a USDC app fee to `HrTf9CzX…XcSq`, owned by `R4rNJHaf…cYX`, and repays the relayer's rent in SOL; both stay inside trade transactions, so neither reaches the funding or exit-watch logic.
+- **Built:** the relayer is seeded as an app signer named `fomo` and the fee owner as an app fee, so FOMO trades carry `app: fomo` and neither address can be anyone's funder, sink or wallet.
+- **Not built: a handle lens.** FOMO publishes no API; the third-party handle-to-wallet services are unverified. pump.fun's API is unofficial and already moved under its own third-party docs (`/coins/{mint}` answered "Cannot GET"), and its profiles are one per wallet. The owner chose not to depend on outside services for now. Revisit if FOMO publishes an API.
+
 ## 10. Copy wizard (phase 5)
 
 Dawn's wizard (size by fixed amount, % of leader's buy, or portfolio-weighted; buys only, buys and sells, hold when down, exit at break-even, reverse; stop loss; minimum market cap), adapted to entities: the leader's buy and portfolio are summed across all of the entity's linked wallets, so a trader splitting one buy over three burners is copied once at the right size. Designed separately when the detection side is proven.

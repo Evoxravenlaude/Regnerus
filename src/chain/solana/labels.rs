@@ -1,9 +1,10 @@
 //! The label book: which addresses are services and not people.
 //!
-//! It starts from a small seed that is safe to ship (Jito's published tip
-//! accounts). Everything else is added by an admin with `/label`, or loaded
-//! from the database at start-up. No trading-app fee wallet is seeded: those
-//! addresses have to be captured from real transactions first.
+//! It starts from a small seed that is safe to ship: Jito's published tip
+//! accounts, and FOMO's relayer and fee owner, captured from real
+//! transactions. Everything else is added by an admin with `/label`, or
+//! loaded from the database at start-up. A trading-app address is seeded only
+//! once it has been captured from real transactions.
 
 use std::collections::HashMap;
 
@@ -24,6 +25,15 @@ pub const JITO_TIP_ACCOUNTS: &[&str] = &[
     "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
 ];
 
+/// FOMO's relayer: it signs and pays the fee for every FOMO trade; the
+/// trader's wallet is the second signer. Captured from real transactions on
+/// 2026-12-01 (1,000 signatures in 3.1 minutes; `tests/fixtures/fomo_buy.json`),
+/// matching Bitquery's FOMO documentation. Never anyone's wallet.
+pub const FOMO_SIGNER: &str = "AgmLJBMDCqWynYnQiPCuj9ewsNNsBJXyzoUhD9LJzN51";
+/// Owner of the USDC account every FOMO trade pays its app fee into
+/// (`HrTf9CzXR1dRH4Sof5QrpmGWwpwAf3qZzwCsEjQpXcSq`), from the same capture.
+pub const FOMO_FEE_OWNER: &str = "R4rNJHaffSUotNmqSKNEfDcJE8A7zJUkaoM5Jkd7cYX";
+
 #[derive(Default)]
 pub struct LabelBook {
     map: RwLock<HashMap<String, Label>>,
@@ -39,6 +49,8 @@ impl LabelBook {
         for address in JITO_TIP_ACCOUNTS {
             book.set(Label { address: (*address).to_string(), class: LabelClass::Tip, name: "jito".to_string(), source: "seed".to_string() });
         }
+        book.set(Label { address: FOMO_SIGNER.to_string(), class: LabelClass::AppSigner, name: "fomo".to_string(), source: "seed".to_string() });
+        book.set(Label { address: FOMO_FEE_OWNER.to_string(), class: LabelClass::AppFee, name: "fomo".to_string(), source: "seed".to_string() });
         book
     }
 

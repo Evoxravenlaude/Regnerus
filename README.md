@@ -70,7 +70,7 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 
 ### First things to do
 
-1. **Label the exchanges your targets use.** The deposit test, the tripwires and the hop match all hinge on knowing which addresses are exchange hot wallets, and none are built in: I could not verify a list from here, and a wrong one would merge strangers. The bot asks when it meets one ("Is this an exchange?"); add them with `/label ADDRESS cex_hot Binance` after checking each on an explorer, or keep them in `labels.json` (`[{"address": "...", "class": "cex_hot", "name": "Binance"}]`). Hot wallets of one exchange share its first word: `Binance 2` and `Binance 3` are both Binance. The eight Jito tip accounts are built in.
+1. **Label the exchanges your targets use.** The deposit test, the tripwires and the hop match all hinge on knowing which addresses are exchange hot wallets, and none are built in: I could not verify a list from here, and a wrong one would merge strangers. The bot asks when it meets one ("Is this an exchange?"); add them with `/label ADDRESS cex_hot Binance` after checking each on an explorer, or keep them in `labels.json` (`[{"address": "...", "class": "cex_hot", "name": "Binance"}]`). Hot wallets of one exchange share its first word: `Binance 2` and `Binance 3` are both Binance. The eight Jito tip accounts are built in, and so are FOMO's relayer (it signs and pays for every FOMO trade) and its fee owner, captured from real trades: FOMO trades are read as the trader's own, marked `app: fomo`, and neither address is ever anyone's wallet.
 2. **Check the trade reader on trades you understand**: `cargo run --release -- classify SIGNATURE WALLET`. The test fixtures were carried over from Yeks and are hand-written, not captured from mainnet. `capture SIGNATURE NAME` saves a real transaction as a fixture.
 3. **Track a few wallets and leave it a day.** `/health` and `/budget` then show the delay from block to card and the credits spent, and `/paper` starts to fill.
 
@@ -143,7 +143,7 @@ src/
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   195 tests
+tests/                   196 tests
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.
@@ -169,4 +169,4 @@ cargo clippy --all-targets -- -D warnings
 - **Incoming token transfers can be missed live**: `logsSubscribe` fires for transactions that mention the wallet's own address, and a token sent to its token account by someone else does not always.
 - **Calibration measures each signal on its own**, as log-odds of being right. It is not a joint fit.
 - **Position sizes are in SOL**, and a trade is one token against SOL, wSOL, USDC or USDT.
-- **Not built**: Helius identity and funded-by lookups, the Bubblemaps cross-check, a drawn holder map, the `/build` landing path, the EVM adapter and the FOMO lens. The design doc lists them as optional or later.
+- **Not built**: Helius identity and funded-by lookups, the Bubblemaps cross-check, a drawn holder map, the `/build` landing path, the EVM adapter, and a FOMO or pump.fun handle lens (neither has an official API; see the design doc, section 9.1). The design doc lists them as optional or later.

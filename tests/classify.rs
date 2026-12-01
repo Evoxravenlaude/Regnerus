@@ -314,3 +314,24 @@ fn a_version_1_transaction_reads_like_any_other() {
     // It is read through to a verdict, whatever it is, without tripping on the new version.
     let _ = regnerus::chain::solana::tx::classify(&tx, "G9PvVCC9SDb2rKmN7scaH9B5UDFKggJeAL9NZRRzsk4F");
 }
+
+#[test]
+fn a_fomo_trade_is_the_traders_own_buy_and_the_app_is_fomo() {
+    // A real FOMO trade (mainnet, 2026-12-01): FOMO's relayer signs and pays
+    // the fee, the trader's wallet is the second signer and owns the tokens.
+    let raw = fixture("fomo_buy");
+    assert_eq!(raw["version"], 1);
+    let tx = parsed(&raw);
+    let trader = "ABEqghMyf1D5Hjyh8pjZAJEkjtJLiXUbbSBfm8KBeY8o";
+    let t = classify_trade(&tx, trader).expect("the trader bought, whoever paid the fee");
+    assert_eq!((t.side, t.quote, t.quote_amount_raw, t.venue), (Side::Buy, Quote::Usdc, 7_788_489, Venue::PumpSwap));
+    assert_eq!(t.mint, "HbAVSKSzBW67KLePwVSx5rgmtYsZRF3sm6CMWYLupump");
+    // The relayer is seeded as FOMO's app signer, so the fingerprint names the
+    // app and is not taken for the trader's own habits.
+    let labels = LabelBook::seeded();
+    assert_eq!(labels.get(regnerus::chain::solana::labels::FOMO_SIGNER).map(|l| (l.class, l.name)), Some((LabelClass::AppSigner, "fomo".to_string())));
+    let print = fingerprint(&tx, trader, &|a| labels.get(a));
+    assert_eq!((print.self_paid, print.wallet_signed, print.app.as_deref()), (false, true, Some("fomo")));
+    // The relayer itself made no trade of its own here.
+    assert!(classify_trade(&tx, regnerus::chain::solana::labels::FOMO_SIGNER).is_none_or(|t| t.mint != "HbAVSKSzBW67KLePwVSx5rgmtYsZRF3sm6CMWYLupump" || t.side != Side::Buy));
+}
