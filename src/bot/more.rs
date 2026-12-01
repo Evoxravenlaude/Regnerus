@@ -325,6 +325,26 @@ impl App {
                 Ok(id) => done(self.do_copy(account, id).await),
                 Err(_) => ("Unknown signal.".to_string(), None, false),
             },
+            // The exchange behind a held deposit address, picked from its question.
+            ["lx" | "ln", ..] if !account.is_admin => ("Only an admin can name an exchange.".to_string(), None, false),
+            ["lx", service, index] => match index.parse::<usize>().ok().and_then(|i| cards::EXCHANGES.get(i)) {
+                Some(name) => {
+                    let reply = self.run_command(account, &format!("/label {service} cex_hot {name}")).await;
+                    (format!("{name}."), Some(Card::text(format!("✅ {}", reply.text))), true)
+                }
+                None => ("Unknown exchange.".to_string(), None, false),
+            },
+            ["ln", service] => match self.dismiss_unnamed(service).await {
+                Ok(n) => {
+                    let text = format!(
+                        "🚫 {} is not an exchange. {} set aside, not tripwires; the senders they gave evidence against stay leads.",
+                        esc(&crate::util::short(service)),
+                        crate::util::count(n, "deposit address", "deposit addresses")
+                    );
+                    ("Set aside.".to_string(), Some(Card::text(text)), true)
+                }
+                Err(error) => (format!("Something went wrong: {error}"), None, false),
+            },
             _ => ("Unknown button.".to_string(), None, false),
         }
     }

@@ -695,6 +695,8 @@ pub fn prompt_text(key: &str) -> Option<(&'static str, &'static str, &'static st
         "wallet" => ("🔍 Look up a wallet", "Send the address.", "tools"),
         "trail" => ("🧭 Trail to an exchange", "Send <code>ADDRESS [days] [min SOL]</code>.", "tools"),
         "map" => ("🫧 Holder map", "Send the token's mint address.", "tools"),
+        // Naming an exchange from a deposit-address question: the key carries the hot wallet.
+        key if key.starts_with("exname:") => ("🏦 Name the exchange", "Send the exchange's name, like <code>Bitvavo</code>.", "home"),
         _ => return None,
     })
 }
@@ -929,18 +931,34 @@ pub fn deposits_lines(deposits: &[DepositAddr]) -> Vec<String> {
     lines
 }
 
-/// Asks the admins to name a service that deposit addresses sweep to.
+/// The brain's answer to a question. Its words are escaped, never read as HTML.
+pub fn brain_card(answer: &str) -> Card {
+    let answer: String = answer.chars().take(3_500).collect();
+    Card { ephemeral: false, text: format!("🧠 {}", esc(&answer)), keyboard: vec![vec![Button::callback("🏠 Home", "m:home")]] }
+}
+
+/// Exchanges offered as buttons when a deposit address needs its exchange
+/// named. A button's data carries the index, so the order is fixed.
+pub const EXCHANGES: &[&str] = &["Binance", "Bybit", "OKX", "Coinbase", "Kraken", "KuCoin", "Bitget", "Gate", "MEXC"];
+
+/// Asks the admins which exchange a deposit address belongs to. The answer
+/// labels the address it sweeps to (the exchange's hot wallet, nobody's
+/// wallet), and the deposit address (the trader's own) becomes a tripwire.
 pub fn label_ask_card(service: &str, deposit: &str, entity: EntityId) -> Card {
     let text = [
-        "🏦 <b>Is this an exchange?</b>".to_string(),
-        format!("{} receives the sweeps of {}, a deposit address E#{entity}'s trail reached. It is busy and pays many wallets, but nobody has named it.", addr_link(service), addr_link(deposit)),
+        "🏦 <b>Which exchange is this deposit address at?</b>".to_string(),
+        format!("E#{entity}'s money went into {}. That address sweeps everything it gets on to {}, which is busy and pays many wallets: the way an exchange deposit address empties into the exchange's hot wallet.", addr_link(deposit), addr_link(service)),
         String::new(),
-        "Check it on Solscan. If it is an exchange hot wallet, name it, and its deposit addresses that an entity paid into itself become tripwires:".to_string(),
-        format!("<code>/label {service} cex_hot NAME</code>"),
-        hint("Until then those addresses are leads: their senders get evidence, not links."),
+        format!("Pick the exchange and {} becomes E#{entity}'s tripwire: whoever pays into it later is linked. The hot wallet is labelled as the exchange's and is never anyone's wallet.", addr_link(deposit)),
+        hint(&format!("Check both on Solscan first. Until then the deposit address is a lead: its senders get evidence, not links. Typed: /label {service} cex_hot NAME")),
     ]
     .join("\n");
-    Card { ephemeral: false, text, keyboard: vec![vec![Button::url("Solscan", account_url(service)), Button::callback(format!("E#{entity}"), format!("e:{entity}"))]] }
+    let mut keyboard: Vec<Vec<Button>> =
+        EXCHANGES.chunks(3).enumerate().map(|(row, names)| names.iter().enumerate().map(|(i, name)| Button::callback(*name, format!("lx:{service}:{}", row * 3 + i))).collect()).collect();
+    keyboard.push(vec![Button::callback("✏️ Other…", format!("lo:{service}")), Button::callback("🚫 Not an exchange", format!("ln:{service}"))]);
+    keyboard.push(vec![Button::url("Deposit on Solscan", account_url(deposit)), Button::url("Hot wallet on Solscan", account_url(service))]);
+    keyboard.push(vec![Button::callback(format!("E#{entity}"), format!("e:{entity}"))]);
+    Card { ephemeral: false, text, keyboard }
 }
 
 /// The result of a grandfunder walk.

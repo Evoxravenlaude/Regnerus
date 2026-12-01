@@ -16,8 +16,10 @@ use crate::obs::budget::Lane;
 
 /// Signatures listed for the density look.
 pub const SERVICE_PAGE: usize = 1_000;
-/// A full page inside this span is busy.
-pub const SERVICE_SPAN_S: i64 = 6 * 3_600;
+/// A full page inside this span is busy. Two days, not hours: a smaller
+/// exchange's withdrawal wallet does about a thousand a day (measured on
+/// one in December 2026), and breadth still tells a trading bot from it.
+pub const SERVICE_SPAN_S: i64 = 48 * 3_600;
 /// How long an answer is kept.
 pub const SERVICE_CACHE_S: i64 = 7 * 86_400;
 /// More distinct transfer counterparties than this in the sample is a service.

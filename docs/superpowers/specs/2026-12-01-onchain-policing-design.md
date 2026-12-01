@@ -108,7 +108,7 @@ Scripts gather and prove. The scoring rules in `src/identity/score.rs` stay the 
 Before any funding-family evidence is written for a wallet that is not already linked, the wallet must pass `service_check`. A service is never a person.
 
 1. Any label (exchange, hub, tip, program) → service.
-2. **Density:** one `getSignaturesForAddress` with limit 1,000. If the page is full and spans six hours or less, the address is busy.
+2. **Density:** one `getSignaturesForAddress` with limit 1,000. If the page is full and spans two days or less, the address is busy (six hours at first; a real exchange withdrawal wallet doing about a thousand transactions a day slipped through, so it was widened).
 3. **Breadth**, only when busy: read 25 transactions. More than 20 distinct transfer counterparties → service; it is learned as a hub and never followed again.
 4. Busy but narrow (a trading bot makes thousands of swaps but few transfers) → person.
 
@@ -164,7 +164,7 @@ One client for the OpenAI chat-completions format with tool calls: `BRAIN_URL`, 
 | Tier | Where | Lifetime | Holds |
 | --- | --- | --- | --- |
 | Working context | in-process session cache | evicted after `AGENT_IDLE_S` (600) idle | the current turn's messages and truncated tool results |
-| Chat history | `agent_messages` | 7 days, purged by housekeeping | user, model and tool messages per account and session; the last *k* (12) are loaded each turn |
+| Chat history | `docs` kind `agentmem`, one record per account (built this way instead of an `agent_messages` table: same behaviour, no migration) | until replaced | the last *k* (12) questions and final answers; tool traffic stays inside its turn, so the window is small and never cut between a call and its result |
 | User notes | `agent_notes` | until deleted | short facts a user asked it to keep ("E#3 is cupsey"), capped per user |
 | Case memory | evidence, wallets, deposits, docs | permanent | everything the scripts proved; the shared graph |
 

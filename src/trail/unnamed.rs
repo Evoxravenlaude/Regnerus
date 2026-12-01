@@ -86,4 +86,25 @@ impl App {
         }
         Ok(promoted)
     }
+
+    /// An admin says `service` is not an exchange. It stays a service (a hub,
+    /// never anyone's wallet), and the deposit addresses held for it are set
+    /// aside: no tripwire. The lead evidence their senders got stays a lead.
+    pub async fn dismiss_unnamed(self: &Arc<Self>, service: &str) -> StoreResult<usize> {
+        let label = Label { address: service.to_string(), class: LabelClass::Hub, name: "not an exchange (admin)".to_string(), source: "admin".to_string() };
+        self.store.put_label(&label).await?;
+        self.labels.set(label);
+        let mut set_aside = 0;
+        for (key, record) in self.store.docs(HELD, "", 5_000).await? {
+            if record.get("service").and_then(Value::as_str) != Some(service) {
+                continue;
+            }
+            self.store.delete_doc(HELD, &key).await?;
+            if let Some(deposit) = self.store.deposit(&key).await? {
+                self.store.put_deposit(&DepositAddr { status: DepositStatus::Rejected, ..deposit }).await?;
+                set_aside += 1;
+            }
+        }
+        Ok(set_aside)
+    }
 }

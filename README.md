@@ -16,8 +16,8 @@ It is one Rust process with a Postgres database and a Telegram bot in front.
 | --- | --- | --- |
 | Paid into the same exchange deposit address as a linked wallet | proof | links outright |
 | Received tokens a linked wallet bought, and sold them | funding | 60 |
-| Its first SOL came from a linked wallet | funding | 45 |
-| It gave a linked wallet its first SOL (a parent in sight) | funding | 45 |
+| Its first funds (SOL, USDC or USDT) came from a linked wallet | funding | 45 |
+| It gave a linked wallet its first funds (a parent in sight) | funding | 45 |
 | Exchange withdrawal matching an entity's deposit: one tight fit / one loose fit or a few / many | funding | 40 / 20 / 5 |
 | Proceeds go to the same plain wallet | funding | 35 |
 | Bought a thinly bought token within 3 slots of the entity / within 60 s | co-buy | 12 / 6 each, cap 36 |
@@ -29,15 +29,15 @@ It is one Rust process with a Postgres database and a Telegram bot in front.
 
 A wallet is **seen** below 40, a **candidate** from 40 (watched, alert only, with Confirm / Not them buttons), and **linked** from 70 *with at least one funding signal*, or by proof, or by an admin. Behaviour alone tops out at 69: it can never link a wallet. An admin's "not them" holds against everything except an admin.
 
-Funding evidence is only ever written for people. Before a wallet that is not yet linked gets any, the **service gate** looks at it: a full page of 1,000 signatures inside six hours is busy, and busy with more than 20 transfer counterparties in 25 transactions is a service (an exchange hot wallet, say). A service is learned as a hub and never proposed; a trading bot is busy but narrow, so it stays a person. Answers are kept for a week. Transfers under 0.001 SOL or $0.01 are dust, what address poisoners send: never a counterparty, and never proof at a tripwire.
+Funding evidence is only ever written for people. Before a wallet that is not yet linked gets any, the **service gate** looks at it: a full page of 1,000 signatures inside two days is busy, and busy with more than 20 transfer counterparties in 25 transactions is a service (an exchange hot wallet, say). A service is learned as a hub and never proposed; a trading bot is busy but narrow, so it stays a person. Answers are kept for a week. Transfers under 0.001 SOL or $0.01 are dust, what address poisoners send: never a counterparty, and never proof at a tripwire.
 
 The jobs behind those signals:
 
 - **Trace back**: who first funded a wallet, followed upward to an exchange, a service, a known entity or the hop limit.
-- **Exit watch**: where a watched wallet's money goes (0.05 SOL or $1 and up, `EXIT_MIN_SOL` and `EXIT_MIN_USD`). A destination that is swept to a labelled exchange hot wallet and has few senders is a personal **deposit address**: everyone who paid into it is linked by proof, and the address becomes a **tripwire**. From then on the stream watches it, and any new wallet that pays in is linked and announced. That is the new-wallet alert. One swept to an unlabelled service is held as a lead until an admin names the service (below).
+- **Exit watch**: where a watched wallet's money goes (0.05 SOL or $1 and up, `EXIT_MIN_SOL` and `EXIT_MIN_USD`). A smaller send is a possible test send: one listing of the destination's history says whether it was the first money that address ever got, and only then is it followed. A fresh wallet first funded in SOL or dollars by the entity is a successor. A destination that is swept to a labelled exchange hot wallet and has few senders is a personal **deposit address**: everyone who paid into it is linked by proof, and the address becomes a **tripwire**. From then on the stream watches it, and any new wallet that pays in is linked and announced. That is the new-wallet alert. One swept to an unlabelled service is held as a lead until an admin names the service (below).
 - **Grandfunder walk** (`/trail`): your Levr method. Inside a time range, total the inflow and outflow of every counterparty and follow the ones carrying the largest share of each wallet's own volume, SOL and dollars (USDC and USDT) measured apart, hop by hop, to an exchange. A wallet that only ever moved a few dollars of USDC is followed like a whale; the share needed rises with each hop so the walk narrows. `/trail ADDRESS days min` with a minimum keeps a fixed SOL floor. Deposit addresses the target paid into itself become tripwires. Ones further along the trail are leads: their senders get evidence, not a link.
 - **Scan on track**: a minute after a wallet is tracked, a shorter walk (30 days, 2 hops, 40 wallets, 400 calls; `SCAN_*`) runs and the tracker gets one card: where it cashed out, its deposit addresses and who else paid into them.
-- **Unnamed services**: a deposit address that sweeps to a busy, broad address with no label is held as pending, its senders get `shared_sink` evidence, and admins are asked once, "Is this an exchange?". `/label ADDRESS cex_hot NAME` then turns every held address an entity paid into itself into a tripwire and links its senders by proof. Proof waits for a name because a payment processor or a casino also collects from many small addresses.
+- **Unnamed services**: a deposit address that sweeps to a busy, broad address with no label is held as pending, its senders get `shared_sink` evidence, and admins are asked once, "Which exchange is this deposit address at?", with a button per exchange, **Other…** to type a name, and **Not an exchange**. Picking one labels the hot wallet behind it (the exchange's, never anyone's wallet) and turns every held deposit address an entity paid into itself, the trader's own, into a tripwire, linking its senders by proof. `/label ADDRESS cex_hot NAME` does the same by hand, and refuses a known deposit address, which must never be labelled as the exchange. Proof waits for a name because a payment processor or a casino also collects from many small addresses.
 - **CEX hop match**: an entity's deposit to an exchange, paired with a withdrawal of about the same amount (less the fee) to a fresh wallet inside the window.
 - **Co-buy scan**: the transactions around each entity buy, read for other wallets buying the same token in the same moment. A crowd in the window says nothing; a wallet that buys beside three different entities is a sniper and is ignored.
 
@@ -50,6 +50,8 @@ The jobs behind those signals:
 **Trades live only when told twice.** Real orders need `EXECUTION_LIVE_MODE=true` *and* `EXECUTION_LIVE_ACK=I_UNDERSTAND_THIS_MOVES_REAL_FUNDS` on the server, and `/live on` plus a trading wallet for the user. Until then everything is paper. A live order is a Jupiter Swap V2 `/order` transaction that the bot vets (one signer, ours; allowlisted programs; no approvals or authority changes; SOL out bounded by the order), signs and hands back through `/execute`.
 
 **Asks a model only about the grey band.** A candidate scoring 50 to 69 is sent, as a case file of addresses, numbers and fixed categories, to a reviewer (Claude over the Messages API). Its verdict is one more row of evidence. It cannot link a wallet with no funding signal, a link it carried sends cards only, and every review is stored and graded against proof later. With no key set, the bot runs on its heuristics alone.
+
+**Answers questions** (the brain). With `UL_BASE_URL` and `UL_API_KEY` (or `BRAIN_URL` and `BRAIN_API_KEY`) set, anything you send that is not a command or an address is a question for a chat model (`BRAIN_MODEL`, any OpenAI-format provider with tool calls). It investigates with the bot's own tools (`wallet`, `entity`, `service_check`, `funder`, `flows`, `deposit_test`, `scan`, `remember`, and `propose` for admins), and the answer arrives as its own message while the bot stays responsive. Each user's last 12 messages and up to 20 notes are kept in the database; a conversation idle for 10 minutes is cleared from RAM. A question may take 8 model calls and 300 RPC credits; 50 questions per user and 500 model calls a day in all. The model cannot link a wallet: `propose` adds one review row (+15) and the scoring rules decide. When the brain is set it is also the grey-band reviewer.
 
 **Grades itself.** Each candidate's score is stored when it is first proposed. When proof or an admin settles it, `/weights` shows how often each score band and each signal was right, and proposes measured points. An admin applies them.
 
@@ -136,11 +138,12 @@ src/
   consensus.rs           blocs and entity votes
   trade/                 gate (pure decisions), engine, sign, venue (Jupiter), keys
   review/                reviewer (trait and client), casefile, calibration
+  brain/                 the chat model client, the agent loop and memory, the tools
   bot/                   telegram, cards, commands, more
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   178 tests
+tests/                   193 tests
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.

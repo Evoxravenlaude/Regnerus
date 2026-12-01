@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod bot;
+pub mod brain;
 pub mod chain;
 pub mod cluster;
 pub mod config;

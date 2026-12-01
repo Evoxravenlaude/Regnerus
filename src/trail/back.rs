@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use super::{JobEnd, JobError, JobResult};
 use crate::app::App;
 use crate::chain::solana::query::signatures_before;
-use crate::chain::solana::tx::{Classified, ParsedTx, classify};
+use crate::chain::solana::tx::{Classified, ParsedTx, USDC_MINT, USDT_MINT, classify};
 use crate::identity::Unique;
 use crate::identity::score::kind;
 use crate::model::*;
@@ -28,9 +28,17 @@ const TIGHT_SECONDS: i64 = 3_600;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Funder {
     pub funder: String,
+    /// The raw amount: lamports for SOL, 6-decimal units for dollars.
     pub lamports: u64,
     pub at: Option<i64>,
     pub signature: String,
+    /// `None` for SOL; USDC or USDT when the first funds were dollars.
+    pub mint: Option<String>,
+}
+
+/// SOL or dollars: what a wallet's first funds can be.
+fn is_funding(mint: Option<&str>) -> bool {
+    matches!(mint, None | Some(USDC_MINT | USDT_MINT))
 }
 
 /// Whether an amount of SOL looks typed by a person (1, 2.5, 10): such
@@ -78,9 +86,9 @@ impl App {
             let Some(raw) = self.rpc.get_transaction(&row.signature, lane).await? else { continue };
             let Some(tx) = ParsedTx::from_value(&raw) else { continue };
             if let Classified::Transfers(found) = classify(&tx, wallet)
-                && let Some(funding) = found.into_iter().find(|t| t.direction == Direction::In && t.mint.is_none())
+                && let Some(funding) = found.into_iter().find(|t| t.direction == Direction::In && is_funding(t.mint.as_deref()) && !super::is_dust(t.mint.as_deref(), t.amount_raw))
             {
-                return Ok(Some(Funder { funder: funding.counterparty, lamports: funding.amount_raw, at: tx.block_time.or(row.block_time), signature: row.signature.clone() }));
+                return Ok(Some(Funder { funder: funding.counterparty, lamports: funding.amount_raw, at: tx.block_time.or(row.block_time), signature: row.signature.clone(), mint: funding.mint }));
             }
         }
         Ok(None)
@@ -102,11 +110,12 @@ impl App {
                 lamports: doc.get("lamports").and_then(Value::as_u64).unwrap_or(0),
                 at: doc.get("at").and_then(Value::as_i64),
                 signature: doc.get("signature").and_then(Value::as_str).unwrap_or("").to_string(),
+                mint: doc.get("mint").and_then(Value::as_str).map(str::to_string),
             }),
             None => {
                 let found = self.first_funder(wallet, Lane::Forensics).await?;
                 let doc = match &found {
-                    Some(f) => json!({ "funder": f.funder, "lamports": f.lamports, "at": f.at, "signature": f.signature }),
+                    Some(f) => json!({ "funder": f.funder, "lamports": f.lamports, "at": f.at, "signature": f.signature, "mint": f.mint }),
                     None => json!({ "funder": null }),
                 };
                 self.store.put_doc("funder", wallet, &doc, self.now()).await?;
@@ -115,6 +124,11 @@ impl App {
         };
         let Some(funder) = funder else { return Ok(JobEnd::Done) };
 
+        if funder.mint.is_some() && self.exchange_of(&funder.funder).is_some() {
+            // Dollars withdrawn from an exchange: the trail goes cold, and the
+            // hop match and habit check compare lamports, so they are skipped.
+            return Ok(JobEnd::Done);
+        }
         if let Some(exchange) = self.exchange_of(&funder.funder) {
             // An exchange withdrawal: the trail goes cold here, unless it
             // pairs with a deposit an entity made just before.
@@ -137,7 +151,7 @@ impl App {
                 let Some(entity) = source.entity_id else { return Ok(JobEnd::Done) };
                 let own = self.store.wallet(wallet).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(entity));
                 if !own {
-                    let details = json!({ "funder": funder.funder, "lamports": funder.lamports });
+                    let details = json!({ "funder": funder.funder, "lamports": funder.lamports, "mint": funder.mint });
                     self.add_evidence(wallet, entity, kind::DIRECT_FUNDING, None, vec![funder.signature.clone()], details, Unique::Key(funder.signature.clone())).await?;
                 }
             }
@@ -149,7 +163,7 @@ impl App {
                 if let Some(entity) = child.and_then(|w| w.entity_id)
                     && known.as_ref().is_none_or(|w| w.entity_id != Some(entity) || w.state == WalletState::Seen)
                 {
-                    let details = json!({ "funded": wallet, "lamports": funder.lamports });
+                    let details = json!({ "funded": wallet, "lamports": funder.lamports, "mint": funder.mint });
                     self.add_evidence(&funder.funder, entity, kind::FUNDED_LINKED, None, vec![funder.signature.clone()], details, Unique::Key(funder.signature.clone())).await?;
                 } else if hops > 0 {
                     self.enqueue("trace_back", &funder.funder, job.entity_id, json!({ "hops": hops - 1, "below": wallet }), 0).await;

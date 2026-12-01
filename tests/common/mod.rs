@@ -189,6 +189,19 @@ impl FakeTelegram {
             .collect()
     }
 
+    /// The buttons under the last message to a chat whose text contains `marker`.
+    pub fn buttons_of(&self, chat: i64, marker: &str) -> Vec<(String, String)> {
+        let sends = self.of("sendMessage");
+        let Some(found) = sends.iter().rev().find(|p| p["chat_id"].as_i64() == Some(chat) && p["text"].as_str().is_some_and(|t| t.contains(marker))) else { return Vec::new() };
+        found["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|row| row.as_array().cloned().unwrap_or_default())
+            .map(|b| (b["text"].as_str().unwrap_or("").to_string(), b["callback_data"].as_str().or(b["url"].as_str()).unwrap_or("").to_string()))
+            .collect()
+    }
+
     pub fn clear(&self) {
         self.calls.lock().clear();
     }

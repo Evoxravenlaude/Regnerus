@@ -20,6 +20,8 @@ use crate::store::StoreResult;
 const HUB_COUNTERPARTIES: usize = 20;
 const SAMPLE_SIGNATURES: usize = 40;
 const SAMPLE_TXS: usize = 25;
+/// Signatures listed to tell a test send to a fresh address from small change.
+const TEST_SEND_LISTING: usize = 10;
 
 fn is_quote_mint(mint: &str) -> bool {
     matches!(mint, WSOL_MINT | USDC_MINT | USDT_MINT)
@@ -56,10 +58,12 @@ impl App {
             Some(USDC_MINT | USDT_MINT) => transfer.amount_raw >= self.settings.exit_min_usd_raw,
             Some(_) => true,
         };
-        if !big_enough || self.labels.get(dest).is_some() || self.store.wallet(dest).await?.is_some_and(|w| w.entity_id == Some(entity)) {
+        // Under the floor it may still be a test send: a trader seeding a new
+        // wallet with a little first. Those are looked at, cheaply, below.
+        if super::is_dust(transfer.mint.as_deref(), transfer.amount_raw) || self.labels.get(dest).is_some() || self.store.wallet(dest).await?.is_some_and(|w| w.entity_id == Some(entity)) {
             return Ok(());
         }
-        let payload = json!({ "from": wallet.address, "linked": linked, "mint": transfer.mint, "amount": transfer.amount_raw, "signature": transfer.signature, "at": at });
+        let payload = json!({ "from": wallet.address, "linked": linked, "mint": transfer.mint, "amount": transfer.amount_raw, "signature": transfer.signature, "at": at, "small": !big_enough });
         // A moment's wait, so a deposit has time to be swept on.
         self.enqueue("inspect", dest, Some(entity), payload, 90).await;
         Ok(())
@@ -109,6 +113,18 @@ impl App {
         if self.labels.get(dest).is_some() || self.store.deposit(dest).await?.is_some() {
             return Ok(JobEnd::Done);
         }
+        // A small send is only worth reading when it was the first money the
+        // address ever got. One short listing says so; nothing else is read.
+        if job.payload.get("small").and_then(Value::as_bool) == Some(true) {
+            let rows = self.rpc.get_signatures(dest, None, TEST_SEND_LISTING, Lane::Forensics).await?;
+            let first_ever = rows.len() < TEST_SEND_LISTING && rows.last().is_some_and(|r| r.signature == signature);
+            if !first_ever {
+                return Ok(JobEnd::Done);
+            }
+        }
+        // Later looks are not small any more: the listing has spoken.
+        let mut later = job.payload.clone();
+        later["small"] = json!(false);
 
         let sample = self.sample_wallet(dest, SAMPLE_SIGNATURES, SAMPLE_TXS, None, Lane::Forensics).await?;
         let senders: BTreeSet<String> = sample.senders().into_iter().map(str::to_string).collect();
@@ -170,7 +186,7 @@ impl App {
             // Nothing has left it yet: a deposit not swept, or a wallet not
             // used. Look again later. An exchange sweeps within minutes, so
             // an address still idle on the last look is taken for a wallet.
-            return Ok(JobEnd::Later(900, job.payload.clone()));
+            return Ok(JobEnd::Later(900, later));
         }
         if !linked {
             return Ok(JobEnd::Done);
@@ -184,15 +200,17 @@ impl App {
                 if bought && sold {
                     self.add_evidence(dest, entity, kind::TOKEN_HANDOFF, None, vec![signature.clone()], json!({ "mint": token, "from": from }), Unique::Key(signature)).await?;
                 } else if bought {
-                    return Ok(JobEnd::Later(1_800, job.payload.clone()));
+                    return Ok(JobEnd::Later(1_800, later));
                 }
             }
-            None if mint.is_none() => {
-                let first_in = sample.flows.iter().rev().find(|f| f.direction == Direction::In && f.mint.is_none());
+            None => {
+                // SOL or dollars. A fresh wallet whose first funds came from
+                // the entity is a successor, whichever it was sent.
+                let first_in = sample.flows.iter().rev().find(|f| f.direction == Direction::In && matches!(f.mint.as_deref(), None | Some(USDC_MINT | USDT_MINT)));
                 let fresh = sample.complete && first_in.is_some_and(|f| f.counterparty == from);
                 if fresh {
-                    self.add_evidence(dest, entity, kind::DIRECT_FUNDING, None, vec![signature.clone()], json!({ "funder": from, "lamports": amount }), Unique::Key(signature)).await?;
-                } else if senders.len() <= self.settings.deposit_max_senders {
+                    self.add_evidence(dest, entity, kind::DIRECT_FUNDING, None, vec![signature.clone()], json!({ "funder": from, "lamports": amount, "mint": mint }), Unique::Key(signature)).await?;
+                } else if mint.is_none() && senders.len() <= self.settings.deposit_max_senders {
                     // An established plain wallet that few others pay: a shared exit sink.
                     self.store.put_doc("sink", dest, &json!({ "entity": entity, "from": from }), self.now()).await?;
                     for sender in senders.iter().filter(|s| **s != from) {
@@ -203,9 +221,8 @@ impl App {
                         self.add_evidence(sender, entity, kind::SHARED_SINK, None, vec![paid], json!({ "sink": dest }), Unique::Key(dest.to_string())).await?;
                     }
                 }
+                // Dollars to an established plain wallet: a payment, not a trail.
             }
-            // A stablecoin to a plain wallet: a payment, not a trail.
-            None => {}
         }
         Ok(JobEnd::Done)
     }

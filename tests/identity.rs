@@ -182,7 +182,7 @@ async fn a_wallet_climbs_from_seen_to_candidate_to_linked_and_followers_are_told
     for chat in [ADMIN, FRIEND] {
         let notice = h.tg.last_to(chat);
         for part in
-            ["Possible new wallet", "E#1 whale", "score <b>57</b>", "first SOL came from a linked wallet <b>+45</b>", "within 3 slots <b>+12</b>", "cobuy +12 (cap 36)", "funding +45", WALLET_2]
+            ["Possible new wallet", "E#1 whale", "score <b>57</b>", "first funds came from a linked wallet <b>+45</b>", "within 3 slots <b>+12</b>", "cobuy +12 (cap 36)", "funding +45", WALLET_2]
         {
             assert!(notice.contains(part), "missing {part:?} in:\n{notice}");
         }

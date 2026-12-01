@@ -680,3 +680,47 @@ async fn the_stream_moves_to_the_fallback_when_the_main_socket_keeps_failing() {
     stop.send(true).unwrap();
     let _ = stream.await;
 }
+
+// ---- the brain's model client: the OpenAI chat-completions format ----
+
+use regnerus::brain::{BrainReviewer, ChatModel, OpenAiChat};
+
+#[tokio::test]
+async fn the_brain_client_speaks_the_openai_format() {
+    tls_provider();
+    let server = MockHttp::start().await;
+    let brain = OpenAiChat::new(&format!("http://{}/v1/", server.addr), "ul_test-KEY", "deepseek-test").unwrap();
+    assert_eq!(brain.model(), "deepseek-test");
+
+    // A tool call comes back as the assistant message, untouched.
+    server.reply(200, json!({ "choices": [{ "message": { "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "wallet", "arguments": "{\"address\":\"x\"}" } }] }, "finish_reason": "tool_calls" }] }));
+    let tools = vec![json!({ "type": "function", "function": { "name": "wallet", "parameters": { "type": "object" } } })];
+    let message = brain.chat(&[json!({ "role": "user", "content": "hi" })], &tools).await.unwrap();
+    assert_eq!(message["tool_calls"][0]["function"]["name"], "wallet");
+    let sent = server.last();
+    assert_eq!((sent.method.as_str(), sent.target.as_str()), ("POST", "/v1/chat/completions"));
+    assert_eq!(sent.headers.get("authorization").map(String::as_str), Some("Bearer ul_test-KEY"));
+    let body: Value = serde_json::from_str(&sent.body).unwrap();
+    assert_eq!((body["model"].as_str(), body["max_tokens"].as_i64(), body["messages"][0]["content"].as_str()), (Some("deepseek-test"), Some(1200), Some("hi")));
+    assert_eq!(body["tools"][0]["function"]["name"], "wallet");
+
+    // Without tools the field is left out, as some providers refuse an empty list.
+    server.reply(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "plain" } }] }));
+    assert_eq!(brain.chat(&[json!({ "role": "user", "content": "hi" })], &[]).await.unwrap()["content"], "plain");
+    assert!(serde_json::from_str::<Value>(&server.last().body).unwrap().get("tools").is_none());
+
+    // A provider error is reported with its message and never with the key.
+    server.reply(402, json!({ "error": { "message": "Insufficient available credit for this request" } }));
+    let error = brain.chat(&[json!({ "role": "user", "content": "hi" })], &[]).await.unwrap_err();
+    assert!(error.contains("http 402") && error.contains("Insufficient available credit") && !error.contains("ul_test-KEY"), "{error}");
+
+    // The grey-band reviewer runs on the same model.
+    server.reply(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "{\"verdict\": \"hold\", \"confidence\": 0.4, \"reasons\": [\"E2: weak\"], \"would_settle\": []}" } }] }));
+    let reviewer = BrainReviewer::new(Arc::new(brain));
+    assert_eq!(reviewer.model(), "deepseek-test");
+    let review = reviewer.review(&json!({ "candidate": { "address": WALLET } })).await.unwrap();
+    assert_eq!((review.verdict, review.confidence), (ReviewVerdict::Hold, 0.4));
+    let body: Value = serde_json::from_str(&server.last().body).unwrap();
+    assert!(body["messages"][0]["role"] == "system" && body["messages"][0]["content"].as_str().unwrap().contains("Answer with one JSON object"));
+    assert!(body["messages"][1]["content"].as_str().unwrap().contains(WALLET), "the case file is the user message");
+}

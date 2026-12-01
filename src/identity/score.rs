@@ -48,8 +48,8 @@ pub mod family {
 pub const KINDS: &[(&str, &str, i32, &str)] = &[
     (kind::DEPOSIT_PROOF, family::PROOF, 100, "paid into the same exchange deposit address"),
     (kind::TOKEN_HANDOFF, family::FUNDING, 60, "received tokens a linked wallet bought, and sold them"),
-    (kind::DIRECT_FUNDING, family::FUNDING, 45, "first SOL came from a linked wallet"),
-    (kind::FUNDED_LINKED, family::FUNDING, 45, "it gave a linked wallet its first SOL"),
+    (kind::DIRECT_FUNDING, family::FUNDING, 45, "first funds came from a linked wallet"),
+    (kind::FUNDED_LINKED, family::FUNDING, 45, "it gave a linked wallet its first funds"),
     (kind::SHARED_SINK, family::FUNDING, 35, "proceeds go to the same plain wallet"),
     (kind::CEX_HOP_TIGHT, family::FUNDING, 40, "exchange withdrawal matching a deposit closely"),
     (kind::CEX_HOP_LOOSE, family::FUNDING, 20, "exchange withdrawal roughly matching a deposit"),

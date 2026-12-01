@@ -315,6 +315,7 @@ impl App {
             let reply = match prompt.key.as_str() {
                 "track" => self.run_command(account, text).await,
                 "find" => self.find_entities(account, text).await.unwrap_or_else(problem),
+                key if key.starts_with("exname:") => self.run_command(account, &format!("/label {} cex_hot {}", &key["exname:".len()..], text.trim())).await,
                 other => self.run_command(account, &format!("/{other} {}", text.trim())).await,
             };
             cards::with_nav(reply, back, None)
@@ -334,6 +335,16 @@ impl App {
             // A bare address is the commonest thing to send: track it.
             return if is_solana_address(first) {
                 self.cmd_track(account, first, &args.join(" ")).await.unwrap_or_else(problem)
+            } else if self.brain().is_some() {
+                // Anything else is a question for the brain. It runs in the
+                // background: updates are handled one at a time, and an
+                // investigation can take a minute.
+                let (app, account, question) = (self.clone(), account.clone(), text.to_string());
+                tokio::spawn(async move {
+                    let answer = app.ask_brain(&account, &question).await;
+                    app.notifier.notify(account.id, &cards::brain_card(&answer)).await;
+                });
+                Card::disposable("🧠 Looking into it…")
             } else {
                 Card::disposable("Paste a Solana wallet address to track it. /start opens the menu, /help lists every command.")
             };
@@ -760,6 +771,17 @@ impl App {
         {
             return Ok(Card::text("That wallet is linked to an entity. Unlink it before labelling it as a service."));
         }
+        // A deposit address is one person's address at an exchange. Labelled
+        // as the exchange, everyone who paid into it would look exchange-funded.
+        if class == LabelClass::CexHot
+            && let Some(deposit) = self.store.deposit(address).await?
+        {
+            return Ok(Card::text(format!(
+                "{} is a deposit address: E#{}'s own address at an exchange, not the exchange's hot wallet. Label the address it sweeps to instead.",
+                esc(&short(address)),
+                deposit.entity_id
+            )));
+        }
         let label = Label { address: address.to_string(), class, name: name.to_ascii_lowercase(), source: "admin".into() };
         self.store.put_label(&label).await?;
         self.labels.set(label.clone());
@@ -871,6 +893,18 @@ impl App {
                     self.expire_prompt_later(&account, id);
                     let now = cards::setting_now(&self.trade_settings(account.id).await, key);
                     (String::new(), Some(cards::prompt_card(key, now.as_deref(), None)), true)
+                }
+                _ => ("Unknown button.".to_string(), None, false),
+            },
+            // "Other…" under a deposit-address question: the exchange's name is typed.
+            ["lo", service] if !account.is_admin => ("Only an admin can name an exchange.".to_string(), None, false),
+            ["lo", service] => match (chat, message_id) {
+                (Some(chat), Some(message_id)) => {
+                    let key = format!("exname:{service}");
+                    let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
+                    self.expire_prompt_later(&account, id);
+                    (String::new(), Some(cards::prompt_card(&key, None, None)), true)
                 }
                 _ => ("Unknown button.".to_string(), None, false),
             },

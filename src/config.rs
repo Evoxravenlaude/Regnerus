@@ -140,6 +140,26 @@ pub struct Settings {
     pub anthropic_url: String,
     pub review_model: String,
     pub review_daily_cap: i64,
+
+    // ---- brain ----
+    /// An OpenAI-format API root (`BRAIN_URL`, else `UL_BASE_URL`). Empty: no brain.
+    pub brain_url: String,
+    pub brain_api_key: String,
+    pub brain_model: String,
+    /// Model calls one question may take before it must answer.
+    pub agent_max_steps: usize,
+    /// RPC credits one question may spend.
+    pub agent_turn_credits: i64,
+    /// Questions one user may ask a day.
+    pub agent_daily_turns: i64,
+    /// Model calls a day, everyone together.
+    pub brain_daily_calls: i64,
+    /// A conversation untouched this long is cleared from memory (it stays in the store).
+    pub agent_idle_s: i64,
+    /// Conversations held in memory at once.
+    pub agent_sessions: usize,
+    /// Earlier messages a question is sent with.
+    pub agent_window: usize,
 }
 
 /// What `EXECUTION_LIVE_ACK` must hold before a real order is sent.
@@ -253,6 +273,26 @@ impl Settings {
                 if model.is_empty() { "claude-sonnet-5-5".to_string() } else { model }
             },
             review_daily_cap: number("REVIEW_DAILY_CAP", 20.0) as i64,
+            brain_url: {
+                let url = text("BRAIN_URL");
+                let url = if url.is_empty() { text("UL_BASE_URL") } else { url };
+                url.trim_end_matches('/').to_string()
+            },
+            brain_api_key: {
+                let key = text("BRAIN_API_KEY");
+                if key.is_empty() { text("UL_API_KEY") } else { key }
+            },
+            brain_model: {
+                let model = text("BRAIN_MODEL");
+                if model.is_empty() { "deepseek-v4.1-flash-1017-abliterated".to_string() } else { model }
+            },
+            agent_max_steps: (number("AGENT_MAX_STEPS", 8.0) as usize).clamp(1, 20),
+            agent_turn_credits: number("AGENT_TURN_CREDITS", 300.0) as i64,
+            agent_daily_turns: number("AGENT_DAILY_TURNS", 50.0) as i64,
+            brain_daily_calls: number("BRAIN_DAILY_CALLS", 500.0) as i64,
+            agent_idle_s: number("AGENT_IDLE_S", 600.0) as i64,
+            agent_sessions: (number("AGENT_SESSIONS", 32.0) as usize).max(1),
+            agent_window: (number("AGENT_WINDOW", 12.0) as usize).clamp(2, 40),
         }
     }
 

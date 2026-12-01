@@ -94,6 +94,10 @@ pub struct App {
     venue: parking_lot::RwLock<Option<Arc<dyn crate::trade::venue::SwapVenue>>>,
     keys: parking_lot::RwLock<Option<Arc<dyn crate::trade::keys::KeyProvider>>>,
     reviewer: parking_lot::RwLock<Option<Arc<dyn crate::review::Reviewer>>>,
+    /// The chat model behind free-text questions. `None`: no brain.
+    brain: parking_lot::RwLock<Option<Arc<dyn crate::brain::ChatModel>>>,
+    /// Conversations held in memory, by account; cleared when idle.
+    pub(crate) sessions: crate::brain::agent::Sessions,
     /// One trade at a time per account: caps are checked and the position
     /// is written under this lock.
     pub(crate) account_locks: Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>,
@@ -143,6 +147,8 @@ impl App {
             venue: parking_lot::RwLock::new(None),
             keys: parking_lot::RwLock::new(None),
             reviewer: parking_lot::RwLock::new(None),
+            brain: parking_lot::RwLock::new(None),
+            sessions: Mutex::new(HashMap::new()),
             account_locks: Mutex::new(HashMap::new()),
             exit_hits: Mutex::new(HashMap::new()),
             instance: format!("{}-{}", std::process::id(), now_nanos()),
@@ -179,6 +185,14 @@ impl App {
 
     pub fn set_reviewer(&self, reviewer: Arc<dyn crate::review::Reviewer>) {
         *self.reviewer.write() = Some(reviewer);
+    }
+
+    pub fn brain(&self) -> Option<Arc<dyn crate::brain::ChatModel>> {
+        self.brain.read().clone()
+    }
+
+    pub fn set_brain(&self, brain: Arc<dyn crate::brain::ChatModel>) {
+        *self.brain.write() = Some(brain);
     }
 
     pub fn now(&self) -> i64 {
