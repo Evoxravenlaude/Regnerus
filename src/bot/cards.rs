@@ -934,7 +934,8 @@ pub fn deposits_lines(deposits: &[DepositAddr]) -> Vec<String> {
 /// The brain's answer to a question. Its words are escaped, never read as HTML.
 pub fn brain_card(answer: &str) -> Card {
     let answer: String = answer.chars().take(3_500).collect();
-    Card { ephemeral: false, text: format!("🧠 {}", esc(&answer)), keyboard: vec![vec![Button::callback("🏠 Home", "m:home")]] }
+    let text = format!("🧠 {}\n\n{}", esc(&answer), hint("Investigation notes, not evidence: links come only from funding evidence, proof or an admin."));
+    Card { ephemeral: false, text, keyboard: vec![vec![Button::callback("🏠 Home", "m:home")]] }
 }
 
 /// Exchanges offered as buttons when a deposit address needs its exchange
@@ -998,6 +999,13 @@ pub fn walk_card(report: &WalkReport, entity: Option<EntityId>, tagged: usize, p
         if proposed > 0 {
             lines.push(hint(&format!("{} proposed as {}: successors or the trader's other wallets.", count(proposed, "wallet", "wallets"), if proposed == 1 { "a candidate" } else { "candidates" })));
         }
+    }
+    if !report.untouched.is_empty() {
+        section(&mut lines, "Funded first, untouched");
+        for (address, _, amount, _) in report.untouched.iter().take(10) {
+            lines.push(format!("⏳ {} · {} · nothing has left it", addr_link(address), amount_text(*amount)));
+        }
+        lines.push(hint("A wallet not used yet, or a deposit address its exchange has not swept: watching, and the first movement decides."));
     }
     if !report.edges.is_empty() {
         section(&mut lines, "Largest flows followed");

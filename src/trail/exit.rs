@@ -182,11 +182,15 @@ impl App {
             }
             return Ok(JobEnd::Done);
         }
-        if sample.outs().next().is_none() && sample.trades.is_empty() && sample.signatures <= 3 && job.attempts < super::MAX_ATTEMPTS {
-            // Nothing has left it yet: a deposit not swept, or a wallet not
-            // used. Look again later. An exchange sweeps within minutes, so
-            // an address still idle on the last look is taken for a wallet.
-            return Ok(JobEnd::Later(900, later));
+        if sample.outs().next().is_none() && sample.trades.is_empty() && sample.signatures <= 3 {
+            // Nothing has left it: a wallet not used yet, or a deposit address
+            // its exchange has not swept (many sweep only when a trade or a
+            // withdrawal needs the funds). Nothing is concluded; it is watched
+            // cheaply until it moves, and the movement decides.
+            if linked {
+                self.watch_dormant(dest, entity, later, sample.signatures).await;
+            }
+            return Ok(JobEnd::Done);
         }
         if !linked {
             return Ok(JobEnd::Done);

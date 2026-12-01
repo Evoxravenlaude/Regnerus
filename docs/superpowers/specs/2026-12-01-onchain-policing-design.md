@@ -152,6 +152,7 @@ Proof still needs a named exchange. That is deliberate: a payment processor or a
 - **Stablecoin funding:** `first_funder` also accepts a first inbound USDC or USDT transfer, so a wallet funded with dollars is traced.
 - **Habit profile:** active hours (UTC histogram), usual buy size, median hold time and venue, computed from stored trades per entity. A fresh wallet matching the profile gets habit evidence. Habit stays capped (10) and behaviour alone still cannot link.
 - **Test sends:** a first-ever transfer from a linked wallet to a fresh address is followed regardless of size.
+- **Untouched addresses (added 2026-12-01, from the owner's experience):** many exchanges sweep a deposit address only when a trade or a withdrawal needs the funds, so "still idle after a few minutes" does not make an address a wallet. An address that received money and never moved it gets no evidence; a dormant watch lists its signatures on a widening schedule (1 h to 30 days, eight calls) and its first movement decides: swept to an exchange, a deposit address; spent or traded, a wallet.
 
 ## 8. The brain (phase 3)
 

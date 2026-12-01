@@ -4,6 +4,7 @@
 //! pace, waits when the day's allowance is spent, and survives a restart.
 
 pub mod back;
+pub mod dormant;
 pub mod exit;
 pub mod service;
 pub mod unnamed;
@@ -104,6 +105,11 @@ pub type JobResult = Result<JobEnd, JobError>;
 
 pub(crate) const MAX_ATTEMPTS: i32 = 4;
 
+/// Runs a job may take. The dormant watch keeps looking on its own schedule.
+fn max_attempts(kind: &str) -> i32 {
+    if kind == "dormant" { dormant::SCHEDULE_S.len() as i32 + 1 } else { MAX_ATTEMPTS }
+}
+
 /// Below this much SOL a transfer is dust (0.001 SOL).
 pub const DUST_LAMPORTS: u64 = 1_000_000;
 /// Below this much USDC or USDT a transfer is dust ($0.01).
@@ -147,11 +153,12 @@ impl App {
             "cobuy" => self.job_cobuy(&job).await,
             "map" => self.job_map(&job).await,
             "review" => self.job_review(&job).await,
+            "dormant" => self.job_dormant(&job).await,
             other => Err(JobError::Failed(format!("unknown job kind {other}"))),
         };
         let outcome = match result {
             Ok(JobEnd::Done) => self.store.finish_job(job.id, true).await,
-            Ok(JobEnd::Later(seconds, payload)) if job.attempts < MAX_ATTEMPTS => self.store.retry_job(job.id, self.now() + seconds, &payload).await,
+            Ok(JobEnd::Later(seconds, payload)) if job.attempts < max_attempts(&job.kind) => self.store.retry_job(job.id, self.now() + seconds, &payload).await,
             Ok(JobEnd::Later(..)) => self.store.finish_job(job.id, true).await,
             // Out of allowance: the job keeps its place and waits an hour.
             Err(JobError::Wait(why)) => {

@@ -37,10 +37,6 @@ const FLOOR_LAMPORTS: u64 = 10_000_000;
 const FLOOR_USD_RAW: u64 = 1_000_000;
 /// More counterparties than this in one sample of 30 transactions is a service.
 const HUB_COUNTERPARTIES: usize = 20;
-/// A wallet funded first by the target is only taken for a successor once its
-/// funding is this old: a deposit address is swept within minutes, a wallet
-/// can sit untouched.
-const SUCCESSOR_MIN_AGE_S: i64 = 3_600;
 
 /// SOL and dollars (USDC and USDT, both 6 decimals) moved, kept apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -157,8 +153,13 @@ pub struct WalkReport {
     /// Started by tracking a wallet, not asked for with `/trail`.
     pub scan: bool,
     /// `(wallet, signature, amount)`: wallets one hop out whose first funds
-    /// ever came from the target. Successors, or the trader's other wallets.
+    /// ever came from the target, and that have moved money since.
+    /// Successors, or the trader's other wallets.
     pub successors: Vec<(String, String, Amount)>,
+    /// `(address, signature, amount, signatures)`: addresses one hop out the
+    /// target funded first that have done nothing since. A wallet not used
+    /// yet, or a deposit address not swept yet: watched until they move.
+    pub untouched: Vec<(String, String, Amount, usize)>,
 }
 
 /// The first SOL or dollars a sampled wallet ever received, when the
@@ -201,15 +202,20 @@ impl App {
                 report.deposits.push(FoundDeposit { address, exchange, hops, senders, personal, unnamed });
                 continue;
             }
-            // One hop out: a wallet whose very first funds came from the target.
+            // One hop out: an address whose very first funds came from the target.
+            // Once it has moved money it is a wallet; until then it may be a
+            // deposit address its exchange has not swept yet.
             if hops == 1
                 && let Some(first) = first_funding(&sample)
                 && first.counterparty == target
-                && first.at.is_some_and(|at| self.now() - at >= SUCCESSOR_MIN_AGE_S)
             {
                 let mut amount = Amount::default();
                 amount.add(first.mint.as_deref(), first.amount_raw);
-                report.successors.push((address.clone(), first.signature.clone(), amount));
+                if sample.outs().next().is_some() || !sample.trades.is_empty() {
+                    report.successors.push((address.clone(), first.signature.clone(), amount));
+                } else {
+                    report.untouched.push((address.clone(), first.signature.clone(), amount, sample.signatures));
+                }
             }
             let flows = shares(&sample);
             if flows.len() > HUB_COUNTERPARTIES {
@@ -304,6 +310,11 @@ impl App {
                         DepositStatus::Rejected => {}
                     }
                 }
+            }
+            for (address, signature, amount, seen) in &report.untouched {
+                let (mint, raw) = if amount.usd_raw > 0 { (Some(USDC_MINT), amount.usd_raw) } else { (None, amount.lamports) };
+                let payload = json!({ "from": target, "linked": true, "mint": mint, "amount": raw, "signature": signature, "at": self.now() });
+                self.watch_dormant(address, entity, payload, *seen).await;
             }
             for (wallet, signature, amount) in &report.successors {
                 if self.store.wallet(wallet).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(entity)) {

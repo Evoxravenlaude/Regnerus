@@ -193,15 +193,18 @@ async fn a_wallet_first_funded_with_usdc_by_a_linked_wallet_becomes_a_candidate(
 }
 
 #[tokio::test]
-async fn usdc_sent_to_a_fresh_wallet_marks_a_successor() {
+async fn usdc_sent_to_a_fresh_wallet_marks_a_successor_once_it_moves() {
     let h = tracked().await;
     let successor = addr(30);
     h.rpc.usdc(WALLET, &successor, 20_000_000, "sigUsdcSeed", T0 + 40);
     h.app.process_signature(WALLET, "sigUsdcSeed", true, false).await;
-    for _ in 0..4 {
-        h.advance(1_000);
-        h.work().await;
-    }
+    h.advance(120);
+    h.work().await;
+    assert_eq!(h.store.wallet(&successor).await.unwrap(), None, "untouched: no evidence yet");
+    // It spends some: a wallet, and its first funds came from the entity.
+    h.rpc.usdc(&successor, &addr(39), 5_000_000, "sigUsdcSpend", T0 + 2_000);
+    h.advance(3_600);
+    h.work().await;
     let wallet = h.store.wallet(&successor).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.score), (WalletState::Candidate, 45));
     assert_eq!(kinds_of(&h.store.evidence_of_wallet(&successor).await.unwrap()), vec![(kind::DIRECT_FUNDING, 45)]);
@@ -414,7 +417,7 @@ async fn an_address_that_pays_a_crowd_is_learned_as_a_hub_and_left_alone() {
 }
 
 #[tokio::test]
-async fn sol_sent_to_a_fresh_wallet_marks_a_successor_once_it_is_clear_it_is_not_a_deposit() {
+async fn an_untouched_address_is_watched_until_it_moves_then_it_is_a_successor() {
     let h = tracked().await;
     let successor = addr(30);
     h.rpc.transfer(WALLET, &successor, 2 * SOL, "sigSeed", T0 + 40);
@@ -425,19 +428,52 @@ async fn sol_sent_to_a_fresh_wallet_marks_a_successor_once_it_is_clear_it_is_not
     h.app.process_signature(WALLET, "sigDust", true, false).await;
     assert_eq!(h.store.job_counts().await.unwrap().0, 2);
 
-    // Idle so far: it could still be a deposit waiting to be swept. Three looks say nothing.
+    // Untouched, it could be a wallet not used yet, or a deposit address its
+    // exchange has not swept (exchanges sweep when a trade or withdrawal needs
+    // the funds). No evidence while it sits; it is only listed now and then.
+    h.advance(120);
+    h.work().await;
+    let reads = h.rpc.fetches().len();
     for _ in 0..3 {
-        h.advance(1_000);
+        h.advance(86_400);
         h.work().await;
         assert_eq!(h.store.wallet(&successor).await.unwrap(), None);
     }
-    // Still idle on the last look: a wallet, funded first by the entity.
-    h.advance(1_000);
+    assert_eq!(h.rpc.fetches().len(), reads, "the dormant watch lists signatures and reads nothing");
+    // It moves money on: a wallet, first funded by the entity.
+    h.rpc.transfer(&successor, &addr(39), SOL / 2, "sigSuccessorSpends", T0 + 300_000);
+    h.advance(7 * 86_400);
     h.work().await;
     let wallet = h.store.wallet(&successor).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.score), (WalletState::Candidate, 45));
     assert_eq!(kinds_of(&h.store.evidence_of_wallet(&successor).await.unwrap()), vec![(kind::DIRECT_FUNDING, 45)]);
     assert_eq!(h.store.wallet(&addr(31)).await.unwrap(), None, "the change led nowhere");
+}
+
+#[tokio::test]
+async fn an_untouched_deposit_address_is_proven_when_its_exchange_finally_sweeps_it() {
+    let h = tracked().await;
+    h.label(&hot(), LabelClass::CexHot, "Bybit");
+    let (deposit, sibling) = (addr(26), addr(27));
+    // Someone paid in long ago; nothing has been swept since.
+    h.rpc.transfer(&sibling, &deposit, 3 * SOL, "sigSiblingEarly", T0 - 5_000);
+    h.rpc.transfer(WALLET, &deposit, 2 * SOL, "sigCashOut", T0 + 40);
+    h.app.process_signature(WALLET, "sigCashOut", true, false).await;
+    h.advance(120);
+    h.work().await;
+    assert_eq!(h.store.deposit(&deposit).await.unwrap(), None, "not provably a deposit address yet");
+    assert_eq!(h.store.wallet(&deposit).await.unwrap(), None, "and never taken for a successor");
+
+    // Weeks later a withdrawal needs the funds and the exchange sweeps it.
+    h.rpc.transfer(&deposit, &hot(), 5 * SOL, "sigLateSweep", T0 + 20 * 86_400);
+    for _ in 0..5 {
+        h.advance(7 * 86_400);
+        h.work().await;
+    }
+    let tagged = h.store.deposit(&deposit).await.unwrap().unwrap();
+    assert_eq!((tagged.status, tagged.exchange.as_str(), tagged.entity_id), (DepositStatus::Qualified, "Bybit", 1));
+    assert_eq!(h.store.wallet(&sibling).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
+    assert_eq!(h.store.wallet(&deposit).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -460,7 +496,8 @@ async fn tokens_handed_to_a_wallet_that_sells_them_is_the_strongest_funding_sign
     let sell = as_wallet("jup_sell", &receiver, "sigReceiverSells", T0 + 600);
     h.rpc.put(&sell);
     h.rpc.push_sig(&receiver, "sigReceiverSells", false);
-    h.advance(2_000);
+    // The dormant watch looks again within the hour and sees it moved.
+    h.advance(3_600);
     h.work().await;
     let wallet = h.store.wallet(&receiver).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.score), (WalletState::Candidate, 60));
@@ -771,32 +808,44 @@ async fn naming_a_service_promotes_each_pending_deposit_for_its_own_entity() {
 }
 
 #[tokio::test]
-async fn a_scan_proposes_the_fresh_wallets_the_target_funded_first() {
+async fn a_scan_proposes_the_wallets_the_target_funded_first_once_they_move() {
     let h = harness();
     h.say(ADMIN, &format!("/track {WALLET} me")).await;
     h.advance(30);
     h.work().await;
+    let (fresh, mover, used) = (addr(85), addr(86), addr(87));
     // The live case: 0.25 SOL to an address that has done nothing since.
-    let (fresh, used, recent) = (addr(85), addr(86), addr(87));
     h.rpc.transfer(WALLET, &fresh, SOL / 4, "sigSeedFresh", T0 - 8_000);
+    // First funded by the target, then it moved money on: a wallet.
+    h.rpc.transfer(WALLET, &mover, SOL / 2, "sigSeedMover", T0 - 7_000);
+    h.rpc.transfer(&mover, &addr(89), SOL / 4, "sigMoverSpends", T0 - 6_000);
     // An address that already had money from someone else is not a successor.
     h.rpc.transfer(&addr(88), &used, SOL, "sigUsedBefore", T0 - 9_500);
     h.rpc.transfer(WALLET, &used, SOL / 4, "sigToUsed", T0 - 7_900);
-    // Funded minutes ago and untouched: it could still be a deposit waiting to be swept.
-    h.rpc.transfer(WALLET, &recent, SOL / 4, "sigTooRecent", T0 - 600);
     h.tg.clear();
 
     h.say(ADMIN, &format!("/trail {WALLET}")).await;
     h.work().await;
-    let wallet = h.store.wallet(&fresh).await.unwrap().unwrap();
+    let wallet = h.store.wallet(&mover).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.score, wallet.entity_id), (WalletState::Candidate, 45, Some(1)));
-    let rows = h.store.evidence_of_wallet(&fresh).await.unwrap();
-    assert_eq!((kinds_of(&rows), rows[0].signatures.clone()), (vec![(kind::DIRECT_FUNDING, 45)], vec!["sigSeedFresh".to_string()]));
-    for other in [&used, &recent] {
-        assert!(h.store.wallet(other).await.unwrap().is_none_or(|w| w.state == WalletState::Seen && w.score == 0), "{other}");
-    }
+    let rows = h.store.evidence_of_wallet(&mover).await.unwrap();
+    assert_eq!((kinds_of(&rows), rows[0].signatures.clone()), (vec![(kind::DIRECT_FUNDING, 45)], vec!["sigSeedMover".to_string()]));
+    assert!(h.store.wallet(&used).await.unwrap().is_none_or(|w| w.score == 0));
+    // The untouched one is a wallet or an unswept deposit address: watched, not proposed.
+    assert_eq!(h.store.wallet(&fresh).await.unwrap(), None);
     let card = h.inbox(ADMIN);
-    assert!(card.contains("Wallets it funded first") && card.contains(&regnerus::util::short(&fresh)), "{card}");
+    for part in ["Wallets it funded first", &regnerus::util::short(&mover), "Funded first, untouched", &regnerus::util::short(&fresh), "watching"] {
+        assert!(
+            card.contains(part),
+            "missing {part:?} in:
+{card}"
+        );
+    }
+    // When it finally moves money on, it is proposed.
+    h.rpc.transfer(&fresh, &addr(90), SOL / 8, "sigFreshSpends", T0 + 1_000);
+    h.advance(3_600);
+    h.work().await;
+    assert_eq!(h.store.wallet(&fresh).await.unwrap().unwrap().state, WalletState::Candidate);
 }
 
 #[tokio::test]
