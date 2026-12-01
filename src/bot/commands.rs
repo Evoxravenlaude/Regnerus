@@ -560,10 +560,17 @@ impl App {
         self.start_watching(address);
         // Who funded it: the start of its trail, and the entity's funding habit.
         self.enqueue("trace_back", address, Some(entity.id), json!({ "hops": 2 }), 20).await;
+        // Where its money went: deposit addresses and the wallets that share them.
+        let scan = if self.settings.scan_on_track {
+            self.enqueue("walk", address, Some(entity.id), json!({ "scan": true, "chat": account.id }), 60).await;
+            " A scan of its trail arrives here in a minute or two."
+        } else {
+            ""
+        };
         log::info!("{} tracked {address} as {}", account.id, entity.tag());
 
         let mut card = self.entity_view(account, entity.id).await?;
-        card.text = format!("✅ <b>Tracking started.</b> <i>Its recent history is being read now; cards begin with its next trade.</i>\n\n{}", card.text);
+        card.text = format!("✅ <b>Tracking started.</b> <i>Its recent history is being read now; cards begin with its next trade.{scan}</i>\n\n{}", card.text);
         Ok(card)
     }
 
@@ -738,7 +745,7 @@ impl App {
         self.entity_view(account, id).await
     }
 
-    async fn cmd_label(&self, args: &[&str]) -> StoreResult<Card> {
+    async fn cmd_label(self: &Arc<Self>, args: &[&str]) -> StoreResult<Card> {
         let classes = LabelClass::all().iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ");
         let usage = format!("Usage: <code>/label ADDRESS class name</code>\nclasses: {classes}");
         let (Some(address), Some(class)) = (args.first().filter(|a| is_solana_address(a)), args.get(1).and_then(|c| LabelClass::parse(&c.to_ascii_lowercase()))) else {
@@ -756,7 +763,16 @@ impl App {
         let label = Label { address: address.to_string(), class, name: name.to_ascii_lowercase(), source: "admin".into() };
         self.store.put_label(&label).await?;
         self.labels.set(label.clone());
-        Ok(Card::text(format!("Labelled {} as {} ({}).", esc(&short(address)), esc(&label.name), label.class)))
+        // Naming an exchange settles the deposit addresses held for it.
+        let mut settled = String::new();
+        if class == LabelClass::CexHot {
+            let exchange = label.name.split_whitespace().next().unwrap_or("exchange");
+            let promoted = self.promote_unnamed(address, exchange).await?;
+            if promoted > 0 {
+                settled = format!(" {} became {}.", crate::util::count(promoted, "deposit address", "deposit addresses"), if promoted == 1 { "a tripwire" } else { "tripwires" });
+            }
+        }
+        Ok(Card::text(format!("Labelled {} as {} ({}).{settled}", esc(&short(address)), esc(&label.name), label.class)))
     }
 
     async fn cmd_unlabel(&self, args: &[&str]) -> StoreResult<Card> {

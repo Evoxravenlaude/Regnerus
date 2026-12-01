@@ -68,6 +68,8 @@ pub struct FakeRpc {
     /// Signatures the node answers `null` for this many more times.
     pub not_yet: Mutex<HashMap<String, u32>>,
     pub broken: Mutex<HashSet<String>>,
+    /// Addresses whose signature listing fails, as a node that is down would.
+    pub broken_sigs: Mutex<HashSet<String>>,
     pub calls: Mutex<Vec<String>>,
     /// Answers to other methods, keyed `method:first-param`, or `method` alone.
     pub raw: Mutex<HashMap<String, Value>>,
@@ -108,6 +110,9 @@ impl ChainRpc for FakeRpc {
 
     async fn get_signatures(&self, address: &str, until: Option<&str>, limit: usize, lane: Lane) -> Result<Vec<SignatureInfo>, RpcError> {
         self.calls.lock().push(format!("sigs:{address}:{}:{}", until.unwrap_or("-"), lane.as_str()));
+        if self.broken_sigs.lock().contains(address) {
+            return Err(RpcError::Http(503));
+        }
         let all = self.sigs.lock().get(address).cloned().unwrap_or_default();
         Ok(all.into_iter().take_while(|row| Some(row.signature.as_str()) != until).take(limit).collect())
     }
@@ -279,6 +284,7 @@ pub fn harness_with(extra: &[(&str, &str)]) -> Harness {
         ("CARDS", "off"),
         ("PROMPT_TTL_SECONDS", "0"),
         ("EPHEMERAL_TTL_SECONDS", "0"),
+        ("SCAN_ON_TRACK", "off"),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -351,7 +357,51 @@ pub fn sol_tx(from: &str, to: &str, lamports: u64, signature: &str, block_time: 
     })
 }
 
+pub const USDC: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+const TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+/// A plain USDC transfer between two owners' token accounts.
+pub fn usdc_tx(from: &str, to: &str, raw: u64, signature: &str, block_time: i64) -> Value {
+    let (from_ata, to_ata) = (format!("{from}usdc"), format!("{to}usdc"));
+    let balance = |index: usize, owner: &str, amount: u64| json!({ "accountIndex": index, "mint": USDC, "owner": owner, "programId": TOKEN_PROGRAM, "uiTokenAmount": { "amount": amount.to_string(), "decimals": 6 } });
+    let start = 1_000_000_000u64;
+    json!({
+        "slot": 300_000_000u64 + (block_time - T0).max(0) as u64 * 2,
+        "blockTime": block_time,
+        "version": "legacy",
+        "transaction": {
+            "signatures": [signature],
+            "message": {
+                "accountKeys": [
+                    { "pubkey": from, "signer": true, "writable": true, "source": "transaction" },
+                    { "pubkey": from_ata, "signer": false, "writable": true, "source": "transaction" },
+                    { "pubkey": to_ata, "signer": false, "writable": true, "source": "transaction" },
+                    { "pubkey": TOKEN_PROGRAM, "signer": false, "writable": false, "source": "transaction" }
+                ],
+                "instructions": [{ "program": "spl-token", "programId": TOKEN_PROGRAM, "parsed": { "type": "transferChecked", "info": {
+                    "source": from_ata, "destination": to_ata, "authority": from, "mint": USDC, "tokenAmount": { "amount": raw.to_string(), "decimals": 6 }
+                } } }]
+            }
+        },
+        "meta": {
+            "err": null, "fee": 5000,
+            "preBalances": [1_000_000_000u64, 2_039_280u64, 2_039_280u64, 1], "postBalances": [1_000_000_000u64 - 5000, 2_039_280u64, 2_039_280u64, 1],
+            "preTokenBalances": [balance(1, from, start), balance(2, to, 0)],
+            "postTokenBalances": [balance(1, from, start - raw), balance(2, to, raw)],
+            "innerInstructions": [], "logMessages": []
+        }
+    })
+}
+
 impl FakeRpc {
+    /// Stores a USDC transfer and lists it in both owners' histories.
+    pub fn usdc(&self, from: &str, to: &str, raw: u64, signature: &str, block_time: i64) {
+        self.put(&usdc_tx(from, to, raw, signature, block_time));
+        for address in [from, to] {
+            self.sigs.lock().entry(address.to_string()).or_default().insert(0, SignatureInfo { signature: signature.to_string(), slot: 0, failed: false, block_time: Some(block_time) });
+        }
+    }
+
     /// Stores a transfer and lists it, newest first, in both wallets' histories.
     pub fn transfer(&self, from: &str, to: &str, lamports: u64, signature: &str, block_time: i64) {
         self.put(&sol_tx(from, to, lamports, signature, block_time));

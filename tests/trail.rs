@@ -107,6 +107,67 @@ async fn the_wallet_that_funded_a_tracked_wallet_is_surfaced_as_its_possible_par
     assert_eq!(h.store.wallet(&parent).await.unwrap(), None);
 }
 
+/// Makes `address` look busy: a full page of 1,000 signatures inside half an
+/// hour, then `recipients` SOL payments out of it to distinct wallets, newest.
+fn busy(h: &Harness, address: &str, recipients: u8) {
+    {
+        let mut sigs = h.rpc.sigs.lock();
+        let list = sigs.entry(address.to_string()).or_default();
+        for i in 0..1_000i64 {
+            list.insert(0, regnerus::chain::solana::rpc::SignatureInfo { signature: format!("sigBusy{address}{i}"), slot: 0, failed: false, block_time: Some(T0 - 5_000 + i) });
+        }
+    }
+    for i in 0..recipients {
+        h.rpc.transfer(address, &addr(150 + i), SOL, &format!("sigPay{address}{i}"), T0 - 3_000 + i as i64);
+    }
+}
+
+#[tokio::test]
+async fn a_busy_broad_funder_is_a_service_and_gets_no_evidence() {
+    let h = harness();
+    let bybit = addr(17);
+    busy(&h, &bybit, 25);
+    h.rpc.transfer(&bybit, WALLET, 10 * SOL, "sigWithdrawal", T0 - 1_000);
+    h.say(ADMIN, &format!("/track {WALLET} me")).await;
+    h.advance(30);
+    h.work().await;
+
+    assert_eq!(h.store.wallet(&bybit).await.unwrap(), None, "an exchange hot wallet is nobody's wallet");
+    assert_eq!(h.app.labels.get(&bybit).map(|l| l.class), Some(LabelClass::Hub));
+    assert_eq!(h.store.doc("service", &bybit).await.unwrap().unwrap()["service"], json!(true));
+    assert!(!h.tg.last_to(ADMIN).contains("Possible new wallet"));
+}
+
+#[tokio::test]
+async fn a_busy_trading_bot_with_few_transfers_is_still_a_person() {
+    let h = harness();
+    let bot = addr(18);
+    busy(&h, &bot, 3);
+    h.rpc.transfer(&bot, WALLET, 10 * SOL, "sigBotFunds", T0 - 1_000);
+    h.say(ADMIN, &format!("/track {WALLET} me")).await;
+    h.advance(30);
+    h.work().await;
+
+    let wallet = h.store.wallet(&bot).await.unwrap().unwrap();
+    assert_eq!((wallet.state, wallet.score), (WalletState::Candidate, 45));
+    assert_eq!(kinds_of(&h.store.evidence_of_wallet(&bot).await.unwrap()), vec![(kind::FUNDED_LINKED, 45)]);
+    assert_eq!(h.store.doc("service", &bot).await.unwrap().unwrap()["service"], json!(false));
+}
+
+#[tokio::test]
+async fn the_gate_lets_evidence_through_when_the_node_fails() {
+    let h = harness();
+    let parent = addr(19);
+    h.rpc.transfer(&parent, WALLET, 10 * SOL, "sigParentFunds", T0 - 1_000);
+    h.rpc.broken_sigs.lock().insert(parent.clone());
+    h.say(ADMIN, &format!("/track {WALLET} me")).await;
+    h.advance(30);
+    h.work().await;
+
+    assert_eq!(h.store.wallet(&parent).await.unwrap().unwrap().state, WalletState::Candidate, "a failed check does not block");
+    assert_eq!(h.store.doc("service", &parent).await.unwrap(), None, "and nothing is cached from it");
+}
+
 #[tokio::test]
 async fn a_plain_funder_is_followed_upward_until_the_hop_limit() {
     let h = tracked().await;
@@ -200,6 +261,47 @@ async fn paying_into_the_same_deposit_address_is_proof_and_the_address_becomes_a
 }
 
 #[tokio::test]
+async fn dust_is_not_a_counterparty() {
+    use regnerus::trail::is_dust;
+    assert!(is_dust(None, 999_999) && !is_dust(None, 1_000_000));
+    assert!(is_dust(Some(USDC), 9_999) && !is_dust(Some(USDC), 10_000));
+    assert!(!is_dust(Some("mintX"), 1), "other tokens are hand-offs, not dust");
+
+    let h = harness();
+    let (target, funder, poisoner) = (addr(90), addr(91), addr(92));
+    h.rpc.transfer(&funder, &target, 2 * SOL, "sigReal", T0 - 100);
+    // A lookalike sends a sliver of USDC so it shows up in the target's history.
+    h.rpc.usdc(&poisoner, &target, 1, "sigPoison", T0 - 50);
+    let sample = h.app.sample_wallet(&target, 40, 25, None, Lane::Forensics).await.unwrap();
+    let who: Vec<&str> = sample.flows.iter().map(|f| f.counterparty.as_str()).collect();
+    assert_eq!(who, vec![funder.as_str()]);
+}
+
+#[tokio::test]
+async fn dust_paid_into_a_tripwire_links_nobody() {
+    let h = tracked().await;
+    let deposit = addr(20);
+    with_deposit(&h, &deposit, 5 * SOL).await;
+    h.advance(120);
+    h.work().await;
+    assert_eq!(h.store.deposit(&deposit).await.unwrap().unwrap().status, DepositStatus::Qualified);
+    let proofs = h.app.proof_count().await;
+
+    let poisoner = addr(93);
+    h.rpc.usdc(&poisoner, &deposit, 1, "sigDustIn", T0 + 9_000);
+    h.app.process_signature(&deposit, "sigDustIn", true, false).await;
+    settle().await;
+    assert_eq!(h.store.wallet(&poisoner).await.unwrap(), None, "a sliver of USDC proves nothing");
+    assert_eq!(h.app.proof_count().await, proofs);
+    // A real payment in USDC still does.
+    let payer = addr(94);
+    h.rpc.usdc(&payer, &deposit, 250_000_000, "sigUsdcIn", T0 + 9_100);
+    h.app.process_signature(&deposit, "sigUsdcIn", true, false).await;
+    settle().await;
+    assert_eq!(h.store.wallet(&payer).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
+}
+
+#[tokio::test]
 async fn an_address_with_many_senders_is_not_a_personal_deposit_address() {
     let h = tracked().await;
     let processor = addr(23);
@@ -252,7 +354,7 @@ async fn sol_sent_to_a_fresh_wallet_marks_a_successor_once_it_is_clear_it_is_not
     h.rpc.transfer(WALLET, &successor, 2 * SOL, "sigSeed", T0 + 40);
     h.app.process_signature(WALLET, "sigSeed", true, false).await;
     // Small change is under the volume filter and is not followed at all.
-    h.rpc.transfer(WALLET, &addr(31), SOL / 10, "sigDust", T0 + 41);
+    h.rpc.transfer(WALLET, &addr(31), SOL / 100, "sigDust", T0 + 41);
     h.app.process_signature(WALLET, "sigDust", true, false).await;
     assert_eq!(h.store.job_counts().await.unwrap().0, 1);
 
@@ -398,6 +500,132 @@ async fn the_walk_follows_the_largest_flows_to_an_exchange_and_tags_what_it_find
     assert!(h.say(FRIEND, "/trail nope").await[0].contains("Usage"));
 }
 
+/// The admin's own case: a wallet that cashes out a few dollars of USDC at a
+/// time into its own exchange deposit address, beside much bigger SOL flows.
+fn small_dollar_trail(h: &Harness, sweeps_to: &str) -> (String, String) {
+    let (deposit, sibling) = (addr(81), addr(83));
+    h.rpc.transfer(&addr(80), WALLET, 50 * SOL, "sigBigIn", T0 - 9_000);
+    h.rpc.usdc(WALLET, &deposit, 1_500_000, "sigUsdc1", T0 - 8_000);
+    h.rpc.usdc(WALLET, &addr(82), 3_200_000, "sigUsdc2", T0 - 7_500);
+    h.rpc.usdc(&sibling, &deposit, 2_000_000, "sigSiblingUsdc", T0 - 7_000);
+    h.rpc.usdc(&deposit, sweeps_to, 3_500_000, "sigUsdcSweep", T0 - 6_900);
+    (deposit, sibling)
+}
+
+#[tokio::test]
+async fn a_walk_follows_small_dollar_flows_to_a_deposit_address() {
+    let h = harness();
+    h.say(ADMIN, &format!("/track {WALLET} me")).await;
+    h.advance(30);
+    h.work().await;
+    h.label(&hot(), LabelClass::CexHot, "Bybit");
+    let (deposit, sibling) = small_dollar_trail(&h, &hot());
+    h.tg.clear();
+
+    let reply = h.say(ADMIN, &format!("/trail {WALLET}")).await;
+    assert!(reply[0].contains("volume-weighted"), "{}", reply[0]);
+    h.work().await;
+    let card = h.tg.last_to(ADMIN);
+    for part in ["volume-weighted flows", "Bybit · 1 hop away · 2 senders · personal", "$1.50", "Tagged 1 deposit address for E#1"] {
+        assert!(card.contains(part), "missing {part:?} in:\n{card}");
+    }
+    assert_eq!(h.store.deposit(&deposit).await.unwrap().unwrap().status, DepositStatus::Qualified);
+    assert_eq!(h.store.wallet(&sibling).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
+}
+
+#[tokio::test]
+async fn tracking_a_wallet_scans_it_and_reports_its_deposit_address() {
+    let h = harness_with(&[("SCAN_ON_TRACK", "on")]);
+    h.label(&hot(), LabelClass::CexHot, "Bybit");
+    let (deposit, sibling) = small_dollar_trail(&h, &hot());
+    let reply = h.say(ADMIN, WALLET).await;
+    assert!(reply.join("\n").contains("A scan of its trail"), "the tracking reply says a scan is coming: {reply:?}");
+
+    // The scan waits a minute, after the trace-back.
+    h.advance(30);
+    h.work().await;
+    assert!(!h.inbox(ADMIN).contains("Scan of"));
+    h.advance(40);
+    h.work().await;
+    let card = h.tg.last_to(ADMIN);
+    for part in ["🔎 <b>Scan of", "30 days", "Bybit · 1 hop away · 2 senders · personal", "Tagged 1 deposit address for E#1"] {
+        assert!(card.contains(part), "missing {part:?} in:\n{card}");
+    }
+    assert_eq!(h.store.deposit(&deposit).await.unwrap().unwrap().status, DepositStatus::Qualified);
+    assert_eq!(h.store.wallet(&sibling).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
+    // Off by default in the other tests, and off when turned off.
+    let h = harness();
+    h.say(ADMIN, WALLET).await;
+    h.advance(120);
+    h.work().await;
+    assert!(!h.inbox(ADMIN).contains("Scan of"));
+}
+
+#[tokio::test]
+async fn a_deposit_address_swept_to_an_unnamed_service_is_a_lead_until_the_service_is_named() {
+    let h = harness();
+    h.say(ADMIN, &format!("/track {WALLET} me")).await;
+    h.advance(30);
+    h.work().await;
+    // No labels at all: the sweep target is only known to be busy and broad.
+    let svc = addr(84);
+    busy(&h, &svc, 25);
+    let (deposit, sibling) = small_dollar_trail(&h, &svc);
+    h.tg.clear();
+
+    h.say(ADMIN, &format!("/trail {WALLET}")).await;
+    h.work().await;
+    let held = h.store.deposit(&deposit).await.unwrap().unwrap();
+    assert_eq!((held.status, held.exchange.as_str(), held.entity_id), (DepositStatus::Pending, "unnamed", 1));
+    let wallet = h.store.wallet(&sibling).await.unwrap().unwrap();
+    assert_eq!((wallet.state, wallet.score), (WalletState::Seen, 35), "a lead, not a link");
+    assert_eq!(kinds_of(&h.store.evidence_of_wallet(&sibling).await.unwrap()), vec![(kind::SHARED_SINK, 35)]);
+    let inbox = h.inbox(ADMIN);
+    assert!(inbox.contains("Is this an exchange?") && inbox.contains(&format!("/label {svc} cex_hot NAME")), "{inbox}");
+    // Asked once per service, however often it is reached.
+    h.say(ADMIN, &format!("/trail {WALLET}")).await;
+    h.work().await;
+    assert_eq!(h.inbox(ADMIN).matches("Is this an exchange?").count(), 1);
+
+    // The admin checks it and names it: the deposit the entity paid into itself becomes proof.
+    let reply = h.say(ADMIN, &format!("/label {svc} cex_hot Bybit")).await.join("\n---\n");
+    assert!(reply.contains("New wallet linked") && reply.contains("1 deposit address became a tripwire"), "{reply}");
+    let named = h.store.deposit(&deposit).await.unwrap().unwrap();
+    assert_eq!((named.status, named.exchange.as_str()), (DepositStatus::Qualified, "bybit"));
+    let wallet = h.store.wallet(&sibling).await.unwrap().unwrap();
+    assert_eq!((wallet.state, wallet.linked_by), (WalletState::Linked, Some(LinkedBy::Proof)));
+    use regnerus::chain::solana::stream::AddressSource;
+    assert!(h.app.addresses().await.contains(&deposit), "now a tripwire");
+}
+
+#[tokio::test]
+async fn naming_a_service_promotes_each_pending_deposit_for_its_own_entity() {
+    let h = harness();
+    let (other, other_deposit, other_sibling) = (addr(95), addr(96), addr(97));
+    h.say(ADMIN, &format!("/track {WALLET} one")).await;
+    h.say(ADMIN, &format!("/track {other} two")).await;
+    h.advance(30);
+    h.work().await;
+    let svc = addr(84);
+    busy(&h, &svc, 25);
+    let (deposit, sibling) = small_dollar_trail(&h, &svc);
+    h.rpc.usdc(&other, &other_deposit, 5_000_000, "sigOtherIn", T0 - 6_000);
+    h.rpc.usdc(&other_sibling, &other_deposit, 1_000_000, "sigOtherSibling", T0 - 5_900);
+    h.rpc.usdc(&other_deposit, &svc, 6_000_000, "sigOtherSweep", T0 - 5_800);
+    h.say(ADMIN, &format!("/trail {WALLET}")).await;
+    h.say(ADMIN, &format!("/trail {other}")).await;
+    h.work().await;
+    assert_eq!(h.store.deposit(&other_deposit).await.unwrap().unwrap().status, DepositStatus::Pending);
+
+    h.say(ADMIN, &format!("/label {svc} cex_hot Bybit")).await;
+    for (address, entity, linked) in [(&deposit, 1, &sibling), (&other_deposit, 2, &other_sibling)] {
+        let tagged = h.store.deposit(address).await.unwrap().unwrap();
+        assert_eq!((tagged.status, tagged.entity_id), (DepositStatus::Qualified, entity));
+        let wallet = h.store.wallet(linked).await.unwrap().unwrap();
+        assert_eq!((wallet.entity_id, wallet.linked_by), (Some(entity), Some(LinkedBy::Proof)), "{linked}");
+    }
+}
+
 #[tokio::test]
 async fn a_walk_stops_at_its_credit_cap_and_says_so() {
     let h = harness_with(&[("WALK_CREDITS", "5"), ("WALK_HOPS", "8")]);
@@ -409,7 +637,7 @@ async fn a_walk_stops_at_its_credit_cap_and_says_so() {
         h.rpc.transfer(&from, &to, 10 * SOL, &format!("sigChain{i}"), T0 - 900 + i as i64);
         from = to;
     }
-    let report = h.app.walk(WALLET, 30, 5 * SOL).await.unwrap();
+    let report = h.app.walk(WALLET, h.app.settings.walk_spec(30, 5 * SOL)).await.unwrap();
     assert!(report.cut_short.as_deref().is_some_and(|why| why.contains("credit cap of 5")), "{report:?}");
     assert!(report.visited < 10 && report.credits >= 5, "{report:?}");
     assert!(report.deposits.is_empty());

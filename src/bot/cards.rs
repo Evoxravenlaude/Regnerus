@@ -171,6 +171,21 @@ fn sol_text(lamports: u64) -> String {
     format!("{} SOL", fmt_units(lamports, 9, 6))
 }
 
+/// Dollars of USDC or USDT (6 decimals), always with cents: `$1.50`.
+fn usd_text(raw: u64) -> String {
+    let cents = raw / 10_000;
+    format!("${}.{:02}", fmt_units(cents / 100, 0, 0), cents % 100)
+}
+
+/// SOL, dollars, or both.
+fn amount_text(amount: crate::trail::walk::Amount) -> String {
+    match (amount.lamports, amount.usd_raw) {
+        (lamports, 0) => sol_text(lamports),
+        (0, usd) => usd_text(usd),
+        (lamports, usd) => format!("{} + {}", sol_text(lamports), usd_text(usd)),
+    }
+}
+
 fn signed_sol(lamports: i64) -> String {
     format!("{}{} SOL", if lamports >= 0 { "+" } else { "−" }, fmt_units(lamports.unsigned_abs(), 9, 4))
 }
@@ -914,17 +929,27 @@ pub fn deposits_lines(deposits: &[DepositAddr]) -> Vec<String> {
     lines
 }
 
+/// Asks the admins to name a service that deposit addresses sweep to.
+pub fn label_ask_card(service: &str, deposit: &str, entity: EntityId) -> Card {
+    let text = [
+        "🏦 <b>Is this an exchange?</b>".to_string(),
+        format!("{} receives the sweeps of {}, a deposit address E#{entity}'s trail reached. It is busy and pays many wallets, but nobody has named it.", addr_link(service), addr_link(deposit)),
+        String::new(),
+        "Check it on Solscan. If it is an exchange hot wallet, name it, and its deposit addresses that an entity paid into itself become tripwires:".to_string(),
+        format!("<code>/label {service} cex_hot NAME</code>"),
+        hint("Until then those addresses are leads: their senders get evidence, not links."),
+    ]
+    .join("\n");
+    Card { ephemeral: false, text, keyboard: vec![vec![Button::url("Solscan", account_url(service)), Button::callback(format!("E#{entity}"), format!("e:{entity}"))]] }
+}
+
 /// The result of a grandfunder walk.
 pub fn walk_card(report: &WalkReport, entity: Option<EntityId>, tagged: usize) -> Card {
+    let filter = if report.min_lamports == 0 { "volume-weighted flows".to_string() } else { format!("flows of {} and up", sol_text(report.min_lamports)) };
+    let title = if report.scan { "🔎 <b>Scan of" } else { "🧭 <b>Trail of" };
     let mut lines = vec![
-        format!("🧭 <b>Trail of {}</b>", addr_link(&report.target)),
-        hint(&format!(
-            "{} days · flows of {} and up · {} read · {} spent",
-            report.days,
-            sol_text(report.min_lamports),
-            count(report.visited, "wallet", "wallets"),
-            count(report.credits, "credit", "credits")
-        )),
+        format!("{title} {}</b>", addr_link(&report.target)),
+        hint(&format!("{} days · {filter} · {} read · {} spent", report.days, count(report.visited, "wallet", "wallets"), count(report.credits, "credit", "credits"))),
     ];
     if let Some(why) = &report.cut_short {
         lines.push(format!("⚠️ Stopped at {why}: the trail may go further."));
@@ -937,26 +962,22 @@ pub fn walk_card(report: &WalkReport, entity: Option<EntityId>, tagged: usize) -
         section(&mut lines, "Exchange deposit addresses reached");
         for found in report.deposits.iter().take(10) {
             let (icon, personal) = if found.personal { ("🎯", "personal") } else { ("👥", "too many senders to be one person's") };
-            lines.push(format!(
-                "{icon} {} · {} · {} away · {} · {personal}",
-                addr_link(&found.address),
-                esc(&found.exchange),
-                count(found.hops, "hop", "hops"),
-                count(found.senders.len(), "sender", "senders")
-            ));
+            let exchange = if found.unnamed.is_some() { "an unnamed service".to_string() } else { esc(&found.exchange) };
+            lines.push(format!("{icon} {} · {exchange} · {} away · {} · {personal}", addr_link(&found.address), count(found.hops, "hop", "hops"), count(found.senders.len(), "sender", "senders")));
         }
     }
     if !report.withdrawals.is_empty() {
         section(&mut lines, "Funded from an exchange");
-        for (wallet, exchange, lamports) in report.withdrawals.iter().take(10) {
-            lines.push(format!("• {} ← {} · {}", addr_link(wallet), esc(exchange), sol_text(*lamports)));
+        for (wallet, exchange, amount) in report.withdrawals.iter().take(10) {
+            lines.push(format!("• {} ← {} · {}", addr_link(wallet), esc(exchange), amount_text(*amount)));
         }
     }
     if !report.edges.is_empty() {
         section(&mut lines, "Largest flows followed");
+        // Nearest first, then largest: the target's own flows lead.
         let mut edges = report.edges.clone();
-        edges.sort_by_key(|(_, _, lamports, _)| std::cmp::Reverse(*lamports));
-        lines.extend(fold(edges.iter().take(8).map(|(from, to, lamports, _)| format!("• {} → {} · {}", addr_link(from), addr_link(to), sol_text(*lamports))).collect()));
+        edges.sort_by_key(|(_, _, amount, hops)| (*hops, std::cmp::Reverse((amount.lamports, amount.usd_raw))));
+        lines.extend(fold(edges.iter().take(8).map(|(from, to, amount, _)| format!("• {} → {} · {}", addr_link(from), addr_link(to), amount_text(*amount))).collect()));
     }
     lines.push(String::new());
     lines.push(match (entity, tagged) {

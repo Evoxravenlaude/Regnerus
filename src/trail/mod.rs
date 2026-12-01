@@ -5,6 +5,8 @@
 
 pub mod back;
 pub mod exit;
+pub mod service;
+pub mod unnamed;
 pub mod walk;
 
 use std::collections::BTreeSet;
@@ -14,7 +16,7 @@ use serde_json::Value;
 
 use crate::app::App;
 use crate::chain::solana::rpc::{RpcError, SignatureInfo};
-use crate::chain::solana::tx::{Classified, ParsedTx, TradeCore, classify};
+use crate::chain::solana::tx::{Classified, ParsedTx, TradeCore, USDC_MINT, USDT_MINT, classify};
 use crate::model::*;
 use crate::obs::budget::Lane;
 use crate::store::StoreError;
@@ -54,6 +56,20 @@ impl Sample {
     }
 }
 
+/// Where a deposit address sends what it receives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sweep {
+    /// A labelled exchange, by name.
+    Named(String),
+    /// An address that behaves like a service but has no label: an exchange
+    /// until an admin says which, or a payment processor, or a casino.
+    Unnamed(String),
+}
+
+/// What a deposit address sweeping to an unnamed service is called until
+/// an admin names the service.
+pub const UNNAMED: &str = "unnamed";
+
 #[derive(Debug)]
 pub enum JobError {
     /// The forensics allowance for today is spent, or the node is unreachable.
@@ -85,6 +101,22 @@ pub enum JobEnd {
 pub type JobResult = Result<JobEnd, JobError>;
 
 pub(crate) const MAX_ATTEMPTS: i32 = 4;
+
+/// Below this much SOL a transfer is dust (0.001 SOL).
+pub const DUST_LAMPORTS: u64 = 1_000_000;
+/// Below this much USDC or USDT a transfer is dust ($0.01).
+pub const DUST_STABLE_RAW: u64 = 10_000;
+
+/// Whether a transfer is too small to say anything about its sender: what
+/// address poisoners send so a lookalike shows up in a wallet's history.
+/// Other tokens are never dust here: a token hand-off can be any size.
+pub fn is_dust(mint: Option<&str>, amount_raw: u64) -> bool {
+    match mint {
+        None => amount_raw < DUST_LAMPORTS,
+        Some(USDC_MINT | USDT_MINT) => amount_raw < DUST_STABLE_RAW,
+        Some(_) => false,
+    }
+}
 
 impl App {
     /// Queues forensics work. Quietly does nothing when the same job is already waiting.
@@ -172,7 +204,7 @@ impl App {
             Classified::Trade(trade) => sample.trades.push(trade),
             Classified::Transfers(found) => {
                 for core in found {
-                    if self.labels.is_class(&core.counterparty, LabelClass::Tip) {
+                    if self.labels.is_class(&core.counterparty, LabelClass::Tip) || is_dust(core.mint.as_deref(), core.amount_raw) {
                         continue;
                     }
                     sample.flows.push(Flow {
@@ -208,6 +240,30 @@ impl App {
         names.sort();
         names.dedup();
         names.into_iter().max_by_key(|name| to_exchange.iter().filter(|n| *n == name).count())
+    }
+
+    /// Where a sampled address sweeps its money: a labelled exchange by
+    /// name, or an unlabelled address that the service gate calls a service.
+    /// `None` when its outflows are not (almost all) to one such place.
+    pub async fn sweep_target(&self, sample: &Sample) -> Option<Sweep> {
+        if let Some(exchange) = self.swept_to_exchange(sample) {
+            return Some(Sweep::Named(exchange));
+        }
+        let outs: Vec<&Flow> = sample.outs().collect();
+        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for flow in &outs {
+            *counts.entry(flow.counterparty.as_str()).or_insert(0) += 1;
+        }
+        let (top, n) = counts.into_iter().max_by_key(|(_, n)| *n)?;
+        if n * 10 < outs.len() * 9 {
+            return None;
+        }
+        // Labelled as something other than a learned hub (a tip account, a
+        // program, an on-ramp): not where an exchange sweeps.
+        if self.labels.get(top).is_some_and(|l| l.class != LabelClass::Hub) {
+            return None;
+        }
+        (self.service_check(top).await == Some(true)).then(|| Sweep::Unnamed(top.to_string()))
     }
 
     /// Marks an address that pays or collects from far too many wallets as a

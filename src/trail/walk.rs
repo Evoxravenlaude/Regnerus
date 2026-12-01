@@ -1,15 +1,22 @@
 //! The grandfunder walk. From a target wallet, inside a time range, total
-//! the inflow and outflow of every counterparty, follow the largest flows
-//! hop by hop, and stop where the money reaches an exchange.
+//! the inflow and outflow of every counterparty, follow the ones that carry
+//! the largest share of each wallet's own volume hop by hop, and stop where
+//! the money reaches an exchange.
+//!
+//! Shares, not fixed amounts: a wallet that only ever moved a few dollars
+//! of USDC is followed as readily as a whale. SOL and dollars are measured
+//! apart, each against the wallet's own total, so no price is needed.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{JobEnd, JobResult, Sample};
+use super::{JobEnd, JobResult, Sample, Sweep, UNNAMED};
 use crate::app::App;
 use crate::bot::cards;
+use crate::chain::solana::tx::{USDC_MINT, USDT_MINT};
+use crate::config::Settings;
 use crate::identity::Unique;
 use crate::identity::score::kind;
 use crate::model::*;
@@ -17,10 +24,104 @@ use crate::obs::budget::Lane;
 
 const SAMPLE_SIGNATURES: usize = 60;
 const SAMPLE_TXS: usize = 30;
-/// Counterparties followed from each wallet, largest flow first.
+/// Counterparties followed from the target, largest share first...
+const BRANCH_TARGET: usize = 12;
+/// ...and from every wallet further out.
 const BRANCH: usize = 6;
-/// More SOL counterparties than this in one sample of 30 transactions is a service.
+/// The share of a wallet's volume a counterparty needs to be followed, by
+/// how far out that wallet is: 0 (the target), 1, 2, 3 and beyond. It rises
+/// so the walk narrows instead of fanning out.
+const SHARE_BY_HOP: [f64; 4] = [0.02, 0.10, 0.25, 0.40];
+/// Below both of these a counterparty is not followed, whatever its share.
+const FLOOR_LAMPORTS: u64 = 10_000_000;
+const FLOOR_USD_RAW: u64 = 1_000_000;
+/// More counterparties than this in one sample of 30 transactions is a service.
 const HUB_COUNTERPARTIES: usize = 20;
+
+/// SOL and dollars (USDC and USDT, both 6 decimals) moved, kept apart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Amount {
+    pub lamports: u64,
+    pub usd_raw: u64,
+}
+
+impl Amount {
+    /// Counts a transfer. False for a token that is neither SOL nor dollars.
+    fn add(&mut self, mint: Option<&str>, raw: u64) -> bool {
+        match mint {
+            None => self.lamports += raw,
+            Some(USDC_MINT | USDT_MINT) => self.usd_raw += raw,
+            Some(_) => return false,
+        }
+        true
+    }
+
+    pub fn plus(self, other: Amount) -> Amount {
+        Amount { lamports: self.lamports + other.lamports, usd_raw: self.usd_raw + other.usd_raw }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.lamports == 0 && self.usd_raw == 0
+    }
+}
+
+/// One counterparty of a sampled wallet and the share of that wallet's
+/// volume it carries: the larger of its SOL share and its dollar share.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Share {
+    pub who: String,
+    pub inflow: Amount,
+    pub outflow: Amount,
+    pub share: f64,
+}
+
+/// Every SOL or dollar counterparty of a sample, largest share first.
+pub fn shares(sample: &Sample) -> Vec<Share> {
+    let mut by: BTreeMap<String, (Amount, Amount)> = BTreeMap::new();
+    let mut total = Amount::default();
+    for flow in &sample.flows {
+        let entry = by.entry(flow.counterparty.clone()).or_default();
+        let side = if flow.direction == Direction::In { &mut entry.0 } else { &mut entry.1 };
+        if side.add(flow.mint.as_deref(), flow.amount_raw) {
+            total.add(flow.mint.as_deref(), flow.amount_raw);
+        }
+    }
+    let part = |part: u64, whole: u64| if whole == 0 { 0.0 } else { part as f64 / whole as f64 };
+    let mut out: Vec<Share> = by
+        .into_iter()
+        .filter(|(_, (inflow, outflow))| !inflow.plus(*outflow).is_zero())
+        .map(|(who, (inflow, outflow))| {
+            let volume = inflow.plus(outflow);
+            let share = part(volume.lamports, total.lamports).max(part(volume.usd_raw, total.usd_raw));
+            Share { who, inflow, outflow, share }
+        })
+        .collect();
+    out.sort_by(|a, b| b.share.total_cmp(&a.share).then_with(|| a.who.cmp(&b.who)));
+    out
+}
+
+/// How far and how wide one walk may go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WalkSpec {
+    pub days: i64,
+    /// A typed minimum: counterparties also need this much SOL. Zero is volume-weighted.
+    pub min_lamports: u64,
+    pub hops: u32,
+    pub wallets: usize,
+    pub credits: u64,
+}
+
+impl Settings {
+    /// A `/trail` walk: the walk limits, with the user's days and minimum.
+    pub fn walk_spec(&self, days: i64, min_lamports: u64) -> WalkSpec {
+        WalkSpec { days, min_lamports, hops: self.walk_hops, wallets: self.walk_wallets, credits: self.walk_credits }
+    }
+
+    /// The scan run when a wallet is tracked: shorter and cheaper than `/trail`.
+    pub fn scan_spec(&self) -> WalkSpec {
+        WalkSpec { days: self.scan_days, min_lamports: 0, hops: self.scan_hops, wallets: self.scan_wallets, credits: self.scan_credits }
+    }
+}
 
 /// A deposit address the walk reached.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +132,8 @@ pub struct FoundDeposit {
     pub senders: Vec<String>,
     /// Passed the sender limit of the deposit test.
     pub personal: bool,
+    /// The service it sweeps to, when that service has no name yet.
+    pub unnamed: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,40 +146,28 @@ pub struct WalkReport {
     /// The walk stopped at a limit, not because it ran out of trail.
     pub cut_short: Option<String>,
     pub deposits: Vec<FoundDeposit>,
-    /// `(wallet, exchange, lamports)`: withdrawals that funded a wallet on the trail.
-    pub withdrawals: Vec<(String, String, u64)>,
-    /// `(from, to, lamports, hops)`: the flows that were followed.
-    pub edges: Vec<(String, String, u64, u32)>,
-}
-
-/// SOL in and out per counterparty, as `(inflow, outflow)` in lamports.
-pub fn totals(sample: &Sample) -> BTreeMap<String, (u64, u64)> {
-    let mut out: BTreeMap<String, (u64, u64)> = BTreeMap::new();
-    for flow in sample.flows.iter().filter(|f| f.mint.is_none()) {
-        let entry = out.entry(flow.counterparty.clone()).or_default();
-        match flow.direction {
-            Direction::In => entry.0 += flow.amount_raw,
-            Direction::Out => entry.1 += flow.amount_raw,
-        }
-    }
-    out
+    /// `(wallet, exchange, amount)`: withdrawals that funded a wallet on the trail.
+    pub withdrawals: Vec<(String, String, Amount)>,
+    /// `(from, to, amount, hops)`: the flows that were followed.
+    pub edges: Vec<(String, String, Amount, u32)>,
+    /// Started by tracking a wallet, not asked for with `/trail`.
+    pub scan: bool,
 }
 
 impl App {
-    pub async fn walk(self: &Arc<Self>, target: &str, days: i64, min_lamports: u64) -> Result<WalkReport, super::JobError> {
-        let settings = &self.settings;
-        let since = self.now() - days * 86_400;
-        let mut report = WalkReport { target: target.to_string(), days, min_lamports, ..WalkReport::default() };
+    pub async fn walk(self: &Arc<Self>, target: &str, spec: WalkSpec) -> Result<WalkReport, super::JobError> {
+        let since = self.now() - spec.days * 86_400;
+        let mut report = WalkReport { target: target.to_string(), days: spec.days, min_lamports: spec.min_lamports, ..WalkReport::default() };
         let mut seen: BTreeSet<String> = BTreeSet::from([target.to_string()]);
         let mut queue: VecDeque<(String, u32)> = VecDeque::from([(target.to_string(), 0)]);
 
         while let Some((address, hops)) = queue.pop_front() {
-            if report.visited >= settings.walk_wallets {
-                report.cut_short = Some(format!("the wallet limit of {}", settings.walk_wallets));
+            if report.visited >= spec.wallets {
+                report.cut_short = Some(format!("the wallet limit of {}", spec.wallets));
                 break;
             }
-            if report.credits >= settings.walk_credits {
-                report.cut_short = Some(format!("the credit cap of {}", settings.walk_credits));
+            if report.credits >= spec.credits {
+                report.cut_short = Some(format!("the credit cap of {}", spec.credits));
                 break;
             }
             let sample = self.sample_wallet(&address, SAMPLE_SIGNATURES, SAMPLE_TXS, Some(since), Lane::Forensics).await?;
@@ -85,41 +176,47 @@ impl App {
 
             // Is this wallet itself a deposit address? Then the trail ends here.
             if hops > 0
-                && let Some(exchange) = self.swept_to_exchange(&sample)
+                && let Some(sweep) = self.sweep_target(&sample).await
             {
                 let senders: Vec<String> = sample.senders().into_iter().map(str::to_string).collect();
-                let personal = senders.len() <= settings.deposit_max_senders;
-                report.deposits.push(FoundDeposit { address, exchange, hops, senders, personal });
+                let personal = senders.len() <= self.settings.deposit_max_senders;
+                let (exchange, unnamed) = match sweep {
+                    Sweep::Named(exchange) => (exchange, None),
+                    Sweep::Unnamed(service) => (UNNAMED.to_string(), Some(service)),
+                };
+                report.deposits.push(FoundDeposit { address, exchange, hops, senders, personal, unnamed });
                 continue;
             }
-            let mut flows: Vec<(String, u64, u64)> = totals(&sample).into_iter().map(|(who, (inflow, outflow))| (who, inflow, outflow)).collect();
-            flows.sort_by_key(|(_, inflow, outflow)| std::cmp::Reverse(inflow + outflow));
+            let flows = shares(&sample);
             if flows.len() > HUB_COUNTERPARTIES {
                 // Pays or collects from a crowd: a service. Not followed, and remembered.
                 self.learn_hub(&address, flows.len()).await;
                 continue;
             }
+            let (needed, branch) = (SHARE_BY_HOP[(hops as usize).min(SHARE_BY_HOP.len() - 1)], if hops == 0 { BRANCH_TARGET } else { BRANCH });
             let mut followed = 0;
-            for (who, inflow, outflow) in flows {
-                if inflow + outflow < min_lamports {
+            for Share { who, inflow, outflow, share } in flows {
+                let volume = inflow.plus(outflow);
+                let floor = volume.lamports >= FLOOR_LAMPORTS || volume.usd_raw >= FLOOR_USD_RAW;
+                if !floor || volume.lamports < spec.min_lamports {
                     continue;
                 }
                 if let Some(exchange) = self.exchange_of(&who) {
-                    if inflow > 0 {
+                    if !inflow.is_zero() {
                         report.withdrawals.push((address.clone(), exchange, inflow));
                     }
                     continue;
                 }
-                if self.labels.get(&who).is_some() {
+                if self.labels.get(&who).is_some() || share < needed {
                     continue;
                 }
-                if inflow > 0 {
+                if !inflow.is_zero() {
                     report.edges.push((who.clone(), address.clone(), inflow, hops + 1));
                 }
-                if outflow > 0 {
+                if !outflow.is_zero() {
                     report.edges.push((address.clone(), who.clone(), outflow, hops + 1));
                 }
-                if hops < settings.walk_hops && followed < BRANCH && seen.insert(who.clone()) {
+                if hops < spec.hops && followed < branch && seen.insert(who.clone()) {
                     queue.push_back((who, hops + 1));
                     followed += 1;
                 }
@@ -133,7 +230,10 @@ impl App {
         let target = job.subject.as_str();
         let days = job.payload.get("days").and_then(Value::as_i64).unwrap_or(self.settings.walk_days);
         let min_lamports = job.payload.get("min_lamports").and_then(Value::as_u64).unwrap_or(self.settings.walk_min_lamports);
-        let report = self.walk(target, days, min_lamports).await?;
+        let scan = job.payload.get("scan").and_then(Value::as_bool).unwrap_or(false);
+        let spec = if scan { self.settings.scan_spec() } else { self.settings.walk_spec(days, min_lamports) };
+        let mut report = self.walk(target, spec).await?;
+        report.scan = scan;
 
         // Tag what was found, when the target belongs to an entity.
         let entity = self.store.wallet(target).await?.filter(|w| w.state == WalletState::Linked).and_then(|w| w.entity_id);
@@ -147,15 +247,21 @@ impl App {
                 // test applies and the address becomes a tripwire. Further
                 // out, the address is someone's on the trail, not provably
                 // the target's, so its senders are leads and not proof.
+                // An unnamed service could be anything that collects from many
+                // addresses, so its deposit addresses wait for a name.
                 let direct = found.hops == 1 && found.senders.iter().any(|s| s == target);
-                let status = match (direct, found.personal) {
-                    (true, true) => DepositStatus::Qualified,
-                    (_, false) => DepositStatus::Rejected,
-                    (false, true) => DepositStatus::Pending,
+                let status = match (direct, found.personal, found.unnamed.is_some()) {
+                    (_, false, _) => DepositStatus::Rejected,
+                    (true, true, false) => DepositStatus::Qualified,
+                    _ => DepositStatus::Pending,
                 };
                 let deposit = DepositAddr { address: found.address.clone(), entity_id: entity, exchange: found.exchange.clone(), status, senders: found.senders.len() as i32, first_seen: self.now() };
                 self.store.put_deposit(&deposit).await?;
                 tagged += 1;
+                if let Some(service) = found.unnamed.as_deref().filter(|_| found.personal) {
+                    self.hold_unnamed(&deposit, service, direct, &found.senders, target).await?;
+                    continue;
+                }
                 for sender in found.senders.iter().filter(|s| s.as_str() != target) {
                     match status {
                         DepositStatus::Qualified => self.deposit_proof(sender, &deposit, "").await?,

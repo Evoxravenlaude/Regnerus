@@ -89,6 +89,12 @@ impl App {
         if self.labels.get(wallet).is_some() {
             return Ok(None);
         }
+        // Funding evidence is about people. A service (an exchange hot wallet,
+        // say) funds and receives from everyone, so it is never proposed.
+        if family_of(kind_name) == score::family::FUNDING && !self.store.wallet(wallet).await?.is_some_and(|w| w.state == WalletState::Linked) && self.service_check(wallet).await == Some(true) {
+            log::info!("{wallet} is a service: no {kind_name} evidence for E#{entity}");
+            return Ok(None);
+        }
         let points = match points {
             Some(points) => points,
             None => self.weights().await.points(kind_name),

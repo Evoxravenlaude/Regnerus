@@ -84,8 +84,10 @@ pub struct Settings {
     pub ephemeral_ttl_s: u64,
 
     // ---- trail ----
-    /// The volume filter: SOL sent out below this is not followed.
+    /// The live exit watch: SOL sent out below this is not inspected...
     pub exit_min_lamports: u64,
+    /// ...nor USDC or USDT below this (raw, 6 decimals).
+    pub exit_min_usd_raw: u64,
     /// The deposit test: more distinct senders than this is not one person's address.
     pub deposit_max_senders: usize,
     /// How long after a deposit a matching exchange withdrawal still counts.
@@ -96,6 +98,12 @@ pub struct Settings {
     pub walk_wallets: usize,
     /// The most credits one walk may spend.
     pub walk_credits: u64,
+    /// Tracking a wallet queues a scan of its trail. `SCAN_ON_TRACK=off` turns it off.
+    pub scan_on_track: bool,
+    pub scan_days: i64,
+    pub scan_hops: u32,
+    pub scan_wallets: usize,
+    pub scan_credits: u64,
     /// Transactions read around an entity's buy when looking for co-buyers. Zero turns the scan off.
     pub cobuy_txs: usize,
     /// "Thinly bought": fewer distinct buyers than this in the window.
@@ -197,14 +205,20 @@ impl Settings {
             cards: !matches!(text("CARDS").to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
             prompt_ttl_s: number("PROMPT_TTL_SECONDS", 300.0) as u64,
             ephemeral_ttl_s: number("EPHEMERAL_TTL_SECONDS", 120.0) as u64,
-            exit_min_lamports: (number("EXIT_MIN_SOL", 0.5) * 1e9) as u64,
+            exit_min_lamports: (number("EXIT_MIN_SOL", 0.05) * 1e9) as u64,
+            exit_min_usd_raw: (number("EXIT_MIN_USD", 1.0) * 1e6) as u64,
             deposit_max_senders: (number("DEPOSIT_MAX_SENDERS", 8.0) as usize).max(1),
             hop_window_s: (number("HOP_WINDOW_HOURS", 6.0) * 3_600.0) as i64,
             walk_days: (number("WALK_DAYS", 30.0) as i64).max(1),
-            walk_min_lamports: (number("WALK_MIN_SOL", 5.0) * 1e9) as u64,
+            walk_min_lamports: (number("WALK_MIN_SOL", 0.0) * 1e9) as u64,
             walk_hops: (number("WALK_HOPS", 4.0) as u32).clamp(1, 8),
             walk_wallets: (number("WALK_WALLETS", 200.0) as usize).clamp(1, 2_000),
             walk_credits: number("WALK_CREDITS", 1_500.0) as u64,
+            scan_on_track: !matches!(text("SCAN_ON_TRACK").to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"),
+            scan_days: (number("SCAN_DAYS", 30.0) as i64).max(1),
+            scan_hops: (number("SCAN_HOPS", 2.0) as u32).clamp(1, 8),
+            scan_wallets: (number("SCAN_WALLETS", 40.0) as usize).clamp(1, 2_000),
+            scan_credits: number("SCAN_CREDITS", 400.0) as u64,
             cobuy_txs: (number("COBUY_TXS", 20.0) as usize).min(100),
             cobuy_thin: (number("COBUY_THIN", 25.0) as usize).max(2),
             forensics_idle_s: (number("FORENSICS_IDLE_S", 5.0) as u64).max(1),

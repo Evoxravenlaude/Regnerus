@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{JobEnd, JobResult};
+use super::{JobEnd, JobResult, Sweep, UNNAMED};
 use crate::app::App;
 use crate::chain::solana::tx::{ParsedTx, USDC_MINT, USDT_MINT, WSOL_MINT, extract_transfers};
 use crate::identity::Unique;
@@ -16,8 +16,6 @@ use crate::model::*;
 use crate::obs::budget::Lane;
 use crate::store::StoreResult;
 
-/// A stablecoin transfer below this is not followed ($50).
-const MIN_STABLE_RAW: u64 = 50_000_000;
 /// More counterparties than this in one sample of 25 transactions is a service, not a person.
 const HUB_COUNTERPARTIES: usize = 20;
 const SAMPLE_SIGNATURES: usize = 40;
@@ -55,7 +53,7 @@ impl App {
         }
         let big_enough = match transfer.mint.as_deref() {
             None => transfer.amount_raw >= self.settings.exit_min_lamports,
-            Some(USDC_MINT | USDT_MINT) => transfer.amount_raw >= MIN_STABLE_RAW,
+            Some(USDC_MINT | USDT_MINT) => transfer.amount_raw >= self.settings.exit_min_usd_raw,
             Some(_) => true,
         };
         if !big_enough || self.labels.get(dest).is_some() || self.store.wallet(dest).await?.is_some_and(|w| w.entity_id == Some(entity)) {
@@ -85,7 +83,8 @@ impl App {
     pub(crate) async fn on_tripwire(self: &Arc<Self>, deposit: &DepositAddr, tx: &ParsedTx, signature: &str) -> StoreResult<usize> {
         let mut proofs = 0;
         for transfer in extract_transfers(tx, &deposit.address) {
-            if transfer.direction != Direction::In {
+            // Dust into a tripwire is a poisoner's calling card, not a deposit.
+            if transfer.direction != Direction::In || super::is_dust(transfer.mint.as_deref(), transfer.amount_raw) {
                 continue;
             }
             let known = self.store.wallet(&transfer.counterparty).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(deposit.entity_id));
@@ -119,8 +118,25 @@ impl App {
             return Ok(JobEnd::Done);
         }
 
-        if let Some(exchange) = self.swept_to_exchange(&sample) {
+        if let Some(sweep) = self.sweep_target(&sample).await {
             let personal = senders.len() <= self.settings.deposit_max_senders;
+            let exchange = match &sweep {
+                Sweep::Named(exchange) => exchange.clone(),
+                Sweep::Unnamed(service) => {
+                    // Paid in by a linked wallet, but swept to a service with
+                    // no name: held until an admin names the service.
+                    if linked {
+                        let status = if personal { DepositStatus::Pending } else { DepositStatus::Rejected };
+                        let deposit = DepositAddr { address: dest.to_string(), entity_id: entity, exchange: UNNAMED.to_string(), status, senders: senders.len() as i32, first_seen: self.now() };
+                        self.store.put_deposit(&deposit).await?;
+                        if personal {
+                            let senders: Vec<String> = senders.iter().cloned().collect();
+                            self.hold_unnamed(&deposit, service, true, &senders, &from).await?;
+                        }
+                    }
+                    return Ok(JobEnd::Done);
+                }
+            };
             if !linked {
                 // A candidate with its own deposit address at an exchange
                 // where the entity has another: weak evidence against.

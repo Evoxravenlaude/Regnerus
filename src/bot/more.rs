@@ -128,10 +128,10 @@ impl App {
         let days = args.get(1).and_then(|d| d.parse::<i64>().ok()).filter(|d| (1..=365).contains(d)).unwrap_or(self.settings.walk_days);
         let min_lamports = args.get(2).and_then(|m| lamports_of(m)).unwrap_or(self.settings.walk_min_lamports);
         self.enqueue("walk", address, None, json!({ "days": days, "min_lamports": min_lamports, "chat": account.id }), 0).await;
+        let filter = if min_lamports == 0 { "volume-weighted flows".to_string() } else { format!("flows of {} SOL and up", fmt_units(min_lamports, 9, 2)) };
         Ok(Card::disposable(format!(
-            "🧭 <b>Walking the trail</b> of <code>{}</code>\n<i>{days} days, flows of {} SOL and up, at most {} hops, {} wallets and {} credits. The result arrives here.</i>",
+            "🧭 <b>Walking the trail</b> of <code>{}</code>\n<i>{days} days, {filter}, at most {} hops, {} wallets and {} credits. The result arrives here.</i>",
             esc(address),
-            fmt_units(min_lamports, 9, 2),
             self.settings.walk_hops,
             self.settings.walk_wallets,
             self.settings.walk_credits

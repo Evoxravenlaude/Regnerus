@@ -29,11 +29,15 @@ It is one Rust process with a Postgres database and a Telegram bot in front.
 
 A wallet is **seen** below 40, a **candidate** from 40 (watched, alert only, with Confirm / Not them buttons), and **linked** from 70 *with at least one funding signal*, or by proof, or by an admin. Behaviour alone tops out at 69: it can never link a wallet. An admin's "not them" holds against everything except an admin.
 
+Funding evidence is only ever written for people. Before a wallet that is not yet linked gets any, the **service gate** looks at it: a full page of 1,000 signatures inside six hours is busy, and busy with more than 20 transfer counterparties in 25 transactions is a service (an exchange hot wallet, say). A service is learned as a hub and never proposed; a trading bot is busy but narrow, so it stays a person. Answers are kept for a week. Transfers under 0.001 SOL or $0.01 are dust, what address poisoners send: never a counterparty, and never proof at a tripwire.
+
 The jobs behind those signals:
 
 - **Trace back**: who first funded a wallet, followed upward to an exchange, a service, a known entity or the hop limit.
-- **Exit watch**: where a watched wallet's money goes. A destination that is swept to a labelled exchange hot wallet and has few senders is a personal **deposit address**: everyone who paid into it is linked by proof, and the address becomes a **tripwire**. From then on the stream watches it, and any new wallet that pays in is linked and announced. That is the new-wallet alert.
-- **Grandfunder walk** (`/trail`): your Levr method. Inside a time range, total the inflow and outflow of every counterparty above a volume filter, follow the largest flows hop by hop, stop at an exchange. Deposit addresses the target paid into itself become tripwires. Ones further along the trail are leads: their senders get evidence, not a link.
+- **Exit watch**: where a watched wallet's money goes (0.05 SOL or $1 and up, `EXIT_MIN_SOL` and `EXIT_MIN_USD`). A destination that is swept to a labelled exchange hot wallet and has few senders is a personal **deposit address**: everyone who paid into it is linked by proof, and the address becomes a **tripwire**. From then on the stream watches it, and any new wallet that pays in is linked and announced. That is the new-wallet alert. One swept to an unlabelled service is held as a lead until an admin names the service (below).
+- **Grandfunder walk** (`/trail`): your Levr method. Inside a time range, total the inflow and outflow of every counterparty and follow the ones carrying the largest share of each wallet's own volume, SOL and dollars (USDC and USDT) measured apart, hop by hop, to an exchange. A wallet that only ever moved a few dollars of USDC is followed like a whale; the share needed rises with each hop so the walk narrows. `/trail ADDRESS days min` with a minimum keeps a fixed SOL floor. Deposit addresses the target paid into itself become tripwires. Ones further along the trail are leads: their senders get evidence, not a link.
+- **Scan on track**: a minute after a wallet is tracked, a shorter walk (30 days, 2 hops, 40 wallets, 400 calls; `SCAN_*`) runs and the tracker gets one card: where it cashed out, its deposit addresses and who else paid into them.
+- **Unnamed services**: a deposit address that sweeps to a busy, broad address with no label is held as pending, its senders get `shared_sink` evidence, and admins are asked once, "Is this an exchange?". `/label ADDRESS cex_hot NAME` then turns every held address an entity paid into itself into a tripwire and links its senders by proof. Proof waits for a name because a payment processor or a casino also collects from many small addresses.
 - **CEX hop match**: an entity's deposit to an exchange, paired with a withdrawal of about the same amount (less the fee) to a fresh wallet inside the window.
 - **Co-buy scan**: the transactions around each entity buy, read for other wallets buying the same token in the same moment. A crowd in the window says nothing; a wallet that buys beside three different entities is a sniper and is ignored.
 
@@ -64,7 +68,7 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 
 ### First things to do
 
-1. **Label the exchanges your targets use.** The deposit test, the tripwires and the hop match all hinge on knowing which addresses are exchange hot wallets, and none are built in: I could not verify a list from here, and a wrong one would merge strangers. Add them with `/label ADDRESS cex_hot Binance` after checking each on an explorer, or keep them in `labels.json` (`[{"address": "...", "class": "cex_hot", "name": "Binance"}]`). Hot wallets of one exchange share its first word: `Binance 2` and `Binance 3` are both Binance. The eight Jito tip accounts are built in.
+1. **Label the exchanges your targets use.** The deposit test, the tripwires and the hop match all hinge on knowing which addresses are exchange hot wallets, and none are built in: I could not verify a list from here, and a wrong one would merge strangers. The bot asks when it meets one ("Is this an exchange?"); add them with `/label ADDRESS cex_hot Binance` after checking each on an explorer, or keep them in `labels.json` (`[{"address": "...", "class": "cex_hot", "name": "Binance"}]`). Hot wallets of one exchange share its first word: `Binance 2` and `Binance 3` are both Binance. The eight Jito tip accounts are built in.
 2. **Check the trade reader on trades you understand**: `cargo run --release -- classify SIGNATURE WALLET`. The test fixtures were carried over from Yeks and are hand-written, not captured from mainnet. `capture SIGNATURE NAME` saves a real transaction as a fixture.
 3. **Track a few wallets and leave it a day.** `/health` and `/budget` then show the delay from block to card and the credits spent, and `/paper` starts to fill.
 
@@ -127,7 +131,7 @@ src/
   pipeline.rs            signature -> transaction -> trade/transfers -> store -> card; backfill
   chain/solana/          tx (trade, transfer and fingerprint reader), rpc, query, stream, labels
   identity/              score (the arithmetic), behaviour, and the resolver that attaches wallets
-  trail/                 the job queue, sampling, back (trace back, hop match), exit, walk
+  trail/                 the job queue, sampling, back (trace back, hop match), exit, walk, service (the gate), unnamed (held deposit addresses)
   cluster/               cobuy, bubble
   consensus.rs           blocs and entity votes
   trade/                 gate (pure decisions), engine, sign, venue (Jupiter), keys
@@ -136,7 +140,7 @@ src/
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   156 tests
+tests/                   178 tests
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.
