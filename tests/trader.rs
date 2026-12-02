@@ -529,7 +529,7 @@ async fn copy_settings_are_set_per_entity_by_command_and_by_button() {
     // Nonsense is refused, and the entity must exist.
     assert!(h.say(FRIEND, "/copy 1 pct lots").await[0].contains("Usage"));
     assert!(h.say(FRIEND, "/copy 1 mode yolo").await[0].contains("Usage"));
-    assert!(h.say(FRIEND, "/copy 9").await[0].contains("no entity E#9"));
+    assert!(h.say(FRIEND, "/copy 9").await[0].contains("no trader E#9"));
     // The entity screen opens it for an entity on auto.
     h.say(FRIEND, "/entity 1").await;
     assert!(h.tg.last_buttons(FRIEND).contains(&("⚙️ Copy settings".to_string(), "cp:1".to_string())), "{:?}", h.tg.last_buttons(FRIEND));
@@ -999,8 +999,8 @@ async fn a_side_wallet_selling_into_the_entitys_buy_flags_it_as_bait() {
 
     let flagged = h.store.entity(1).await.unwrap().unwrap();
     assert!(flagged.bait && !flagged.copyable);
-    assert!(h.inbox(FRIEND).contains("flagged as <b>bait</b>") && h.inbox(FRIEND).contains("Auto-copy of this entity is stopped"), "{}", h.inbox(FRIEND));
-    assert!(h.say(FRIEND, "/entity 1").await[0].contains("flagged as bait"));
+    assert!(h.inbox(FRIEND).contains("flagged as <b>bait</b>") && h.inbox(FRIEND).contains("Auto-copy of this trader is stopped"), "{}", h.inbox(FRIEND));
+    assert!(h.say(FRIEND, "/entity 1").await[0].contains("🚩 bait"));
     // The next buy is a card, not a copy.
     let before = positions(&h, FRIEND).await.len();
     h.tg.clear();

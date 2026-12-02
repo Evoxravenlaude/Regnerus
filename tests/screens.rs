@@ -40,6 +40,21 @@ async fn a_backlog_goes_out_paced_and_merged_with_every_cards_buttons() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn an_alert_goes_as_a_message_of_its_own_and_breaks_a_merge() {
+    let h = harness_with(&[("TELEGRAM_CHAT_INTERVAL", "1.05")]);
+    h.app.notifier.notify(ADMIN, &card("one", "e:1")).await;
+    settle().await;
+    h.app.notifier.notify(ADMIN, &card("two", "e:2")).await;
+    let alert = h.app.notifier.alert(ADMIN, &card("which exchange?", "lx:1")).await;
+    h.app.notifier.notify(ADMIN, &card("three", "e:3")).await;
+    h.app.notifier.notify(ADMIN, &card("four", "e:4")).await;
+    h.app.notifier.flush().await;
+    // Its buttons are never mixed with another card's.
+    assert_eq!(h.tg.sent_to(ADMIN), vec!["one", "two", "which exchange?", "three\n\nfour"]);
+    assert!(alert.delivered() && !alert.merged());
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_merge_stops_before_telegrams_limits_and_edits_go_alone() {
     let h = harness_with(&[("TELEGRAM_CHAT_INTERVAL", "1.05")]);
     h.app.notifier.notify(ADMIN, &Card::text("first")).await;

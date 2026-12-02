@@ -14,14 +14,13 @@ use serde_json::{Value, json};
 
 use super::UNNAMED;
 use crate::app::App;
-use crate::bot::cards;
 use crate::identity::Unique;
 use crate::identity::score::kind;
 use crate::model::*;
 use crate::store::StoreResult;
 
 /// `docs` kind of a held deposit address, keyed by the address.
-const HELD: &str = "pendingdep";
+pub const HELD: &str = "pendingdep";
 /// `docs` kind recording that the admins were asked about a service.
 const ASKED: &str = "labelask";
 
@@ -43,9 +42,13 @@ impl App {
         }
         if self.store.doc(ASKED, service).await?.is_none() {
             self.store.put_doc(ASKED, service, &json!({ "deposit": deposit.address, "entity": deposit.entity_id, "at": now }), now).await?;
-            let card = cards::label_ask_card(service, &deposit.address, deposit.entity_id);
+            let label = self.store.entity(deposit.entity_id).await?.map(|e| e.label).unwrap_or_default();
+            let card = crate::bot::case::name_exchange_card(service, &deposit.address, deposit.entity_id, &label, None);
+            let summary = format!("❓ {} needs its exchange named", crate::bot::cards::addr_link(&deposit.address));
             for admin in &self.settings.admin_ids {
-                self.notifier.notify(*admin, &card).await;
+                if !self.hold_for_case(*admin, deposit.entity_id, &summary, &card) {
+                    self.notifier.alert(*admin, &card).await;
+                }
             }
         }
         log::info!("{} held as a deposit address of unnamed service {service} for E#{}", deposit.address, deposit.entity_id);
@@ -62,6 +65,7 @@ impl App {
                 continue;
             }
             self.store.delete_doc(HELD, &key).await?;
+            self.rename_book(&key, exchange).await;
             let Some(mut deposit) = self.store.deposit(&key).await? else { continue };
             deposit.exchange = exchange.to_string();
             if record.get("direct").and_then(Value::as_bool) == Some(true) && deposit.status == DepositStatus::Pending {
@@ -100,6 +104,7 @@ impl App {
                 continue;
             }
             self.store.delete_doc(HELD, &key).await?;
+            self.rename_book(&key, "not an exchange").await;
             if let Some(deposit) = self.store.deposit(&key).await? {
                 self.store.put_deposit(&DepositAddr { status: DepositStatus::Rejected, ..deposit }).await?;
                 set_aside += 1;

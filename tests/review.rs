@@ -99,7 +99,7 @@ async fn a_grey_band_candidate_is_reviewed_and_the_verdict_is_one_more_row_of_ev
     // Link adds 15: 75, over the line with a funding signal, and marked as the reviewer's.
     let wallet = h.store.wallet(WALLET_2).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.linked_by, wallet.score), (WalletState::Linked, Some(LinkedBy::Review), 75));
-    assert!(h.tg.last_to(ADMIN).contains("with the reviewer's vote (75); cards only"), "{}", h.tg.last_to(ADMIN));
+    assert!(h.tg.last_to(ADMIN).contains("linked by score (75) with the AI reviewer's vote: alerts only, no copies"), "{}", h.tg.last_to(ADMIN));
     // The review is kept whole, for grading later.
     let stored = h.store.docs("review", WALLET_2, 10).await.unwrap();
     assert_eq!(stored.len(), 1);
@@ -107,7 +107,7 @@ async fn a_grey_band_candidate_is_reviewed_and_the_verdict_is_one_more_row_of_ev
     assert!(stored[0].1["case"]["evidence"].is_array());
     // And its note is on the wallet card.
     let card = h.say(ADMIN, &format!("/wallet {WALLET_2}")).await;
-    assert!(card[0].contains("<b>Reviewer</b> · link · confidence 80%") && card[0].contains("E1: funded directly"), "{}", card[0]);
+    assert!(card[0].contains("🤖 AI reviewer: link, 80% sure · E1: funded directly"), "{}", card[0]);
     assert!(h.say(ADMIN, "/health").await[0].contains("Reviewer: fake-model"));
     // One review per wallet: nothing more is queued.
     assert_eq!(h.work().await, 0);

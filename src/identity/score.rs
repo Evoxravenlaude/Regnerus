@@ -46,21 +46,21 @@ pub mod family {
 
 /// `(kind, family, starting points, what it means)`.
 pub const KINDS: &[(&str, &str, i32, &str)] = &[
-    (kind::DEPOSIT_PROOF, family::PROOF, 100, "paid into the same exchange deposit address"),
+    (kind::DEPOSIT_PROOF, family::PROOF, 100, "paid into the trader's own exchange deposit address"),
     (kind::TOKEN_HANDOFF, family::FUNDING, 60, "received tokens a linked wallet bought, and sold them"),
     (kind::DIRECT_FUNDING, family::FUNDING, 45, "first funds came from a linked wallet"),
     (kind::FUNDED_LINKED, family::FUNDING, 45, "it gave a linked wallet its first funds"),
-    (kind::SHARED_SINK, family::FUNDING, 35, "proceeds go to the same plain wallet"),
+    (kind::SHARED_SINK, family::FUNDING, 35, "pays into the same address as a linked wallet"),
     (kind::CEX_HOP_TIGHT, family::FUNDING, 40, "exchange withdrawal matching a deposit closely"),
     (kind::CEX_HOP_LOOSE, family::FUNDING, 20, "exchange withdrawal roughly matching a deposit"),
     (kind::CEX_HOP_WEAK, family::FUNDING, 5, "one of several withdrawals that fit a deposit"),
-    (kind::HABIT, family::HABIT, 10, "same exchange and amount band as the entity's funding"),
+    (kind::HABIT, family::HABIT, 10, "funded from the same exchange, in the same amounts"),
     (kind::COBUY_SLOTS, family::COBUY, 12, "bought a thinly bought token within 3 slots"),
     (kind::COBUY_MINUTE, family::COBUY, 6, "bought a thinly bought token within 60 seconds"),
     (kind::ROTATION, family::TIMING, 8, "an old wallet went quiet as this one started"),
     (kind::FINGERPRINT, family::FINGERPRINT, 15, "builds transactions the same way"),
-    (kind::OTHER_DEPOSIT, family::NEGATIVE, -10, "uses a different deposit address at the same exchange"),
-    (kind::AI_REVIEW, family::REVIEW, 15, "the reviewer's verdict"),
+    (kind::OTHER_DEPOSIT, family::NEGATIVE, -10, "has its own deposit address at the same exchange"),
+    (kind::AI_REVIEW, family::REVIEW, 15, "the AI reviewer's vote"),
 ];
 
 pub fn family_of(kind_name: &str) -> &'static str {
@@ -72,7 +72,7 @@ pub fn family_of(kind_name: &str) -> &'static str {
 
 pub fn describe(kind_name: &str) -> &'static str {
     match kind_name {
-        kind::ROOT => "the wallet this entity was started from",
+        kind::ROOT => "the wallet this trader was started from",
         kind::ADMIN_LINK | kind::ADMIN_CONFIRM => "an admin said so",
         other => KINDS.iter().find(|(k, ..)| *k == other).map(|(.., text)| *text).unwrap_or("evidence"),
     }

@@ -305,10 +305,10 @@ pub fn fit(text: &str) -> String {
 pub async fn set_command_menu(tg: &dyn TelegramCall, admins: &[i64]) {
     const USER: &[(&str, &str)] = &[
         ("start", "Home"),
-        ("entities", "Tracked traders"),
-        ("candidates", "Wallets waiting for a decision"),
-        ("track", "Track a wallet: /track ADDRESS label"),
-        ("wallet", "A wallet's case file: /wallet ADDRESS"),
+        ("entities", "Traders you track"),
+        ("candidates", "Wallets to check"),
+        ("track", "Start a case: /track ADDRESS name"),
+        ("wallet", "One wallet: /wallet ADDRESS"),
         ("trail", "Grandfunder walk: /trail ADDRESS [days] [min SOL]"),
         ("map", "Holder map: /map MINT"),
         ("positions", "Open copies"),

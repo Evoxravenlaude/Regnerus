@@ -12,31 +12,31 @@ use crate::obs::health::HealthSnapshot;
 use crate::store::Counts;
 use crate::util::{ago, count, esc, fmt_compact, fmt_units, short};
 
-fn account_url(address: &str) -> String {
+pub(crate) fn account_url(address: &str) -> String {
     format!("https://solscan.io/account/{address}")
 }
 
-fn token_url(mint: &str) -> String {
+pub(crate) fn token_url(mint: &str) -> String {
     format!("https://solscan.io/token/{mint}")
 }
 
-fn tx_url(signature: &str) -> String {
+pub(crate) fn tx_url(signature: &str) -> String {
     format!("https://solscan.io/tx/{signature}")
 }
 
-fn chart_url(mint: &str) -> String {
+pub(crate) fn chart_url(mint: &str) -> String {
     format!("https://dexscreener.com/solana/{mint}")
 }
 
-fn link(url: &str, text: &str) -> String {
+pub(crate) fn link(url: &str, text: &str) -> String {
     format!("<a href=\"{url}\">{}</a>", esc(text))
 }
 
-fn addr_link(address: &str) -> String {
+pub(crate) fn addr_link(address: &str) -> String {
     link(&account_url(address), &short(address))
 }
 
-fn mint_link(mint: &str) -> String {
+pub(crate) fn mint_link(mint: &str) -> String {
     link(&token_url(mint), &short(mint))
 }
 
@@ -52,7 +52,7 @@ pub(crate) fn hint(text: &str) -> String {
 }
 
 /// A blank line, then a bold heading.
-fn section(lines: &mut Vec<String>, title: &str) {
+pub(crate) fn section(lines: &mut Vec<String>, title: &str) {
     lines.push(String::new());
     lines.push(format!("<b>{title}</b>"));
 }
@@ -62,7 +62,7 @@ fn section(lines: &mut Vec<String>, title: &str) {
 /// so a cut by `fit` never splits a tag.
 const FOLD_AFTER: usize = 5;
 
-fn fold(mut lines: Vec<String>) -> Vec<String> {
+pub(crate) fn fold(mut lines: Vec<String>) -> Vec<String> {
     if lines.len() > FOLD_AFTER {
         lines[0] = format!("<blockquote expandable>{}", lines[0]);
         if let Some(last) = lines.last_mut() {
@@ -73,7 +73,7 @@ fn fold(mut lines: Vec<String>) -> Vec<String> {
 }
 
 /// `▰▰▰▱▱▱▱▱▱▱` for a share of a cap.
-fn bar(used: i64, cap: i64) -> String {
+pub(crate) fn bar(used: i64, cap: i64) -> String {
     const WIDTH: i64 = 10;
     let filled = if cap <= 0 { 0 } else { ((used.max(0) * WIDTH + cap - 1) / cap).min(WIDTH) };
     format!("{}{}", "▰".repeat(filled as usize), "▱".repeat((WIDTH - filled) as usize))
@@ -119,7 +119,7 @@ pub fn page_bounds(len: usize, page: usize) -> (usize, usize) {
 
 /// ⬅️ Prev · n/N · Next ➡️, each only where it applies. `screen` takes the
 /// page number (counted from 1) as its argument.
-fn page_row(screen: &str, page: usize, pages: usize) -> Vec<Button> {
+pub(crate) fn page_row(screen: &str, page: usize, pages: usize) -> Vec<Button> {
     let mut row = Vec::new();
     if page > 0 {
         row.push(Button::callback("⬅️ Prev", format!("m:{screen} {page}")));
@@ -134,7 +134,7 @@ fn page_row(screen: &str, page: usize, pages: usize) -> Vec<Button> {
 }
 
 /// Buttons two to a row.
-fn pairs(buttons: Vec<Button>) -> Vec<Vec<Button>> {
+pub(crate) fn pairs(buttons: Vec<Button>) -> Vec<Vec<Button>> {
     buttons.chunks(2).map(<[Button]>::to_vec).collect()
 }
 
@@ -167,18 +167,18 @@ pub fn quote_text(quote: Quote, raw: u64) -> String {
     }
 }
 
-fn sol_text(lamports: u64) -> String {
+pub(crate) fn sol_text(lamports: u64) -> String {
     format!("{} SOL", fmt_units(lamports, 9, 6))
 }
 
 /// Dollars of USDC or USDT (6 decimals), always with cents: `$1.50`.
-fn usd_text(raw: u64) -> String {
+pub(crate) fn usd_text(raw: u64) -> String {
     let cents = raw / 10_000;
     format!("${}.{:02}", fmt_units(cents / 100, 0, 0), cents % 100)
 }
 
 /// SOL, dollars, or both.
-fn amount_text(amount: crate::trail::walk::Amount) -> String {
+pub(crate) fn amount_text(amount: crate::trail::walk::Amount) -> String {
     match (amount.lamports, amount.usd_raw) {
         (lamports, 0) => sol_text(lamports),
         (0, usd) => usd_text(usd),
@@ -198,7 +198,7 @@ fn result_dot(lamports: i64) -> &'static str {
     }
 }
 
-fn side_mark(side: Side) -> &'static str {
+pub(crate) fn side_mark(side: Side) -> &'static str {
     match side {
         Side::Buy => "🟢",
         Side::Sell => "🔴",
@@ -206,7 +206,7 @@ fn side_mark(side: Side) -> &'static str {
 }
 
 /// `0.101 SOL → 3.5M 2cHN…2c8W` for a buy; the other way round for a sell.
-fn swap_line(side: Side, quote: Quote, quote_raw: u64, token_raw: u64, decimals: u8, mint: &str) -> String {
+pub(crate) fn swap_line(side: Side, quote: Quote, quote_raw: u64, token_raw: u64, decimals: u8, mint: &str) -> String {
     let token = format!("{} {}", fmt_compact(token_raw, decimals), mint_link(mint));
     let money = quote_text(quote, quote_raw);
     match side {
@@ -286,7 +286,7 @@ pub fn with_copy_button(mut card: Card, signal: &Signal) -> Card {
     card
 }
 
-fn trade_line(trade: &Trade, now: i64) -> String {
+pub(crate) fn trade_line(trade: &Trade, now: i64) -> String {
     let when = trade.block_time.unwrap_or(trade.seen_at);
     format!(
         "{} {} · {} · {} ago",
@@ -297,15 +297,7 @@ fn trade_line(trade: &Trade, now: i64) -> String {
     )
 }
 
-fn wallet_line(wallet: &Wallet) -> String {
-    let how = match (wallet.state, wallet.linked_by) {
-        (WalletState::Linked, Some(by)) => format!("linked ({by})"),
-        (state, _) => state.to_string(),
-    };
-    format!("{} · {how}", addr_link(&wallet.address))
-}
-
-fn follow_icon(follow: FollowMode) -> &'static str {
+pub(crate) fn follow_icon(follow: FollowMode) -> &'static str {
     match follow {
         FollowMode::Off => "🔕",
         FollowMode::Cards => "🔔",
@@ -313,82 +305,26 @@ fn follow_icon(follow: FollowMode) -> &'static str {
     }
 }
 
-/// One entity: its wallets, whether this user follows it, its latest trades.
-pub fn entity_card(entity: &Entity, wallets: &[Wallet], follow: FollowMode, trades: &[Trade], now: i64) -> Card {
-    let standing = if entity.bait {
-        " · 🚩 flagged as bait"
-    } else if entity.copyable {
-        " · ✅ copyable"
-    } else {
-        ""
-    };
-    let mut lines = vec![format!("👤 <b>{}</b> · {}{standing}", esc(&entity.tag()), entity.status)];
-    lines.push(format!(
-        "{} {}",
-        follow_icon(follow),
-        match follow {
-            FollowMode::Off => "You are not following it.",
-            FollowMode::Cards => "You follow it: a card for every buy and sell.",
-            FollowMode::Auto => "You follow it on auto: a card for every trade, and its buys are copied with your /settings once it is copyable.",
-        }
-    ));
-    section(&mut lines, &format!("Wallets ({})", wallets.len()));
-    if wallets.is_empty() {
-        lines.push(hint("None."));
-    }
-    lines.extend(fold(tree(wallets.iter().map(wallet_line).collect())));
-    section(&mut lines, "Recent trades");
-    if trades.is_empty() {
-        lines.push(hint("None seen yet."));
-    }
-    lines.extend(fold(trades.iter().map(|t| trade_line(t, now)).collect()));
-
-    let mut row = match follow {
-        FollowMode::Off => vec![Button::callback("Follow", format!("f:{}:cards", entity.id)).success()],
-        FollowMode::Cards => vec![Button::callback("Mute", format!("f:{}:off", entity.id)), Button::callback("Auto-copy", format!("f:{}:auto", entity.id)).success()],
-        FollowMode::Auto => vec![Button::callback("Mute", format!("f:{}:off", entity.id)), Button::callback("Cards only", format!("f:{}:cards", entity.id))],
-    };
-    row.push(Button::callback("Refresh", format!("r:{}", entity.id)));
-    let more = vec![Button::callback("« Entities", "m:entities"), Button::callback("🧾 Paper results", "m:paper")];
-    let mut keyboard = vec![row];
-    if follow == FollowMode::Auto {
-        keyboard.push(vec![Button::callback("⚙️ Copy settings", format!("cp:{}", entity.id))]);
-    }
-    keyboard.push(more);
-    Card { ephemeral: false, text: lines.join("\n"), keyboard }
-}
-
-fn wallets_short(n: usize) -> String {
-    format!("{n}w")
-}
-
-/// `/entities`: every entity that is not retired, with this user's follow
-/// state, a page at a time; a tap opens one. `query` is set for Find.
+/// `/entities`: every trader not retired, with this user's follow state, a
+/// page at a time; a tap opens its page in place. `query` is set for Find.
 pub fn entities_card(rows: &[(Entity, usize, FollowMode)], page: usize, query: Option<&str>) -> Card {
     let find_row = vec![Button::callback("🔎 Find", "p:find"), Button::callback("➕ Track", "p:track")];
     if rows.is_empty() {
         let text = match query {
-            Some(q) => format!("{}\n{}", head("🔎", &format!("Entities found · {}", esc(q))), hint("Nothing matches. Try fewer letters, an id like E#3, or one of its wallets.")),
-            None => format!("{}\n{}", head("📋", "Entities"), hint("No entities yet. Paste a wallet address, or send <code>/track ADDRESS label</code>.")),
+            Some(q) => format!("{}\n{}", head("🔎", &format!("Traders found · {}", esc(q))), hint("Nothing matches. Try fewer letters, an id like E#3, or one of its wallets.")),
+            None => format!("{}\n{}", head("👥", "Traders"), hint("No traders yet. Paste a wallet address to start one.")),
         };
         return Card { ephemeral: false, text, keyboard: vec![find_row] };
     }
     let (page, pages) = page_bounds(rows.len(), page);
-    let following = rows.iter().filter(|(_, _, f)| *f != FollowMode::Off).count();
     let title = match query {
-        Some(q) => head("🔎", &format!("Entities found · {}", esc(q))),
-        None => head("📋", &format!("Entities ({})", rows.len())),
+        Some(q) => head("🔎", &format!("Traders found · {}", esc(q))),
+        None => head("👥", &format!("Traders ({})", rows.len())),
     };
-    let mut lines = vec![title, hint(&format!("{following} followed · 🔔 cards · ⚡ auto · 🔕 muted · tap one to open it")), String::new()];
+    let mut lines = vec![title, hint("🔔 followed · ⚡ auto-copy · 🔕 not followed"), String::new()];
     let shown = &rows[page * PAGE_SIZE..((page + 1) * PAGE_SIZE).min(rows.len())];
     let mut buttons = Vec::new();
     for (entity, wallets, follow) in shown {
-        let noun = if *wallets == 1 { "wallet" } else { "wallets" };
-        let state = match follow {
-            FollowMode::Off => "muted",
-            FollowMode::Cards => "following",
-            FollowMode::Auto => "following · auto",
-        };
         let status = if entity.status == EntityStatus::Tracking { String::new() } else { format!(" · {}", entity.status) };
         let flag = if entity.bait {
             " · 🚩"
@@ -397,9 +333,9 @@ pub fn entities_card(rows: &[(Entity, usize, FollowMode)], page: usize, query: O
         } else {
             ""
         };
-        lines.push(format!("{} <b>{}</b> · {wallets} {noun} · {state}{status}{flag}", follow_icon(*follow), esc(&entity.tag())));
+        lines.push(format!("{} <b>{}</b> · {}{status}{flag}", follow_icon(*follow), esc(&entity.tag()), count(*wallets, "wallet", "wallets")));
         let label: String = entity.tag().chars().take(22).collect();
-        buttons.push(Button::callback(format!("{} {label} · {}", follow_icon(*follow), wallets_short(*wallets)), format!("e:{}", entity.id)));
+        buttons.push(Button::callback(format!("{} {label}", follow_icon(*follow)), format!("ev:{}:t", entity.id)));
     }
     let mut keyboard = pairs(buttons);
     let nav = page_row("entities", page, pages);
@@ -410,101 +346,7 @@ pub fn entities_card(rows: &[(Entity, usize, FollowMode)], page: usize, query: O
     Card { ephemeral: false, text: lines.join("\n"), keyboard }
 }
 
-/// What `/wallet` shows about one transfer's other side.
-pub struct TransferRow<'a> {
-    pub transfer: &'a Transfer,
-    /// The label on the counterparty, if it is a known service.
-    pub label: Option<Label>,
-}
-
-/// Everything `/wallet` shows about one address.
-pub struct WalletView<'a> {
-    pub address: &'a str,
-    pub wallet: Option<&'a Wallet>,
-    pub entity: Option<&'a Entity>,
-    /// Set when the address itself is a labelled service.
-    pub label: Option<&'a Label>,
-    pub evidence: &'a [Evidence],
-    pub trades: &'a [Trade],
-    pub transfers: &'a [TransferRow<'a>],
-}
-
-fn state_icon(state: WalletState) -> &'static str {
-    match state {
-        WalletState::Linked => "🔗",
-        WalletState::Candidate => "🟡",
-        WalletState::Rejected => "✕",
-        _ => "⚪",
-    }
-}
-
-/// `/wallet`: the case file. State, entity, every evidence row, recent
-/// trades and transfers.
-pub fn wallet_card(view: &WalletView<'_>, now: i64) -> Card {
-    let WalletView { address, wallet, entity, label, evidence, trades, transfers } = *view;
-    let icon = wallet.map(|w| state_icon(w.state)).unwrap_or("🔎");
-    let mut lines = vec![format!("{icon} <b>Wallet</b> {}", addr_link(address)), format!("<code>{}</code>", esc(address))];
-    if let Some(label) = label {
-        lines.push(format!("🏷 Labelled as a service: {} ({})", esc(&label.name), label.class));
-    }
-    match (wallet, entity) {
-        (Some(wallet), Some(entity)) => {
-            let how = wallet.linked_by.map(|by| format!(" by {by}")).unwrap_or_default();
-            let relation = if wallet.state == WalletState::Linked { "Linked to".to_string() } else { format!("{} for", capitalised(&wallet.state.to_string())) };
-            lines.push(format!("{relation} <b>{}</b>{how} · score <b>{}</b>", esc(&entity.tag()), wallet.score));
-            lines.push(hint(&format!("first seen {} ago", ago(now - wallet.first_seen))));
-        }
-        (Some(wallet), None) => lines.push(format!("{} · not attached to an entity", capitalised(&wallet.state.to_string()))),
-        (None, _) => lines.push(hint("Not known to the bot. Tap Track, or send <code>/track</code> with this address, to follow it.")),
-    }
-    if !evidence.is_empty() {
-        section(&mut lines, "Evidence");
-        let rows = evidence
-            .iter()
-            .take(12)
-            .map(|row| {
-                let points = if row.voided { format!("<s>{}</s> (voided)", signed(row.points)) } else { format!("<b>{}</b>", signed(row.points)) };
-                format!("• {} {points} · {} · {}", esc(describe(&row.kind)), esc(&row.family), esc(&row.source))
-            })
-            .collect();
-        lines.extend(fold(rows));
-    }
-    if !trades.is_empty() {
-        section(&mut lines, "Recent trades");
-        lines.extend(fold(trades.iter().map(|t| trade_line(t, now)).collect()));
-    }
-    if !transfers.is_empty() {
-        section(&mut lines, "Recent transfers");
-        let rows = transfers
-            .iter()
-            .map(|row| {
-                let t = row.transfer;
-                let amount = match &t.mint {
-                    None => format!("{} SOL", fmt_units(t.amount_raw, 9, 4)),
-                    Some(mint) => format!("{} {}", fmt_compact(t.amount_raw, t.decimals), mint_link(mint)),
-                };
-                let named = row.label.as_ref().map(|l| format!(" ({}, {})", esc(&l.name), l.class)).unwrap_or_default();
-                let (arrow, way) = if t.direction == Direction::In { ("↘", "in from") } else { ("↗", "out to") };
-                let when = t.block_time.map(|at| format!(" · {} ago", ago(now - at))).unwrap_or_default();
-                format!("{arrow} {amount} {way} {}{named}{when}", addr_link(&t.counterparty))
-            })
-            .collect();
-        lines.extend(fold(rows));
-    }
-    let mut row = Vec::new();
-    match entity {
-        Some(entity) => row.push(Button::callback(format!("E#{}", entity.id), format!("e:{}", entity.id))),
-        None if label.is_none() => row.push(Button::callback("Track", format!("a:{address}"))),
-        None => {}
-    }
-    if label.is_none() {
-        row.push(Button::callback("Trail", format!("t:{address}")));
-    }
-    row.push(Button::url("Solscan", account_url(address)));
-    Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![row] }
-}
-
-fn capitalised(word: &str) -> String {
+pub(crate) fn capitalised(word: &str) -> String {
     let mut chars = word.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -597,7 +439,7 @@ pub struct HomeView {
     pub now: i64,
 }
 
-fn counted(label: &str, n: usize) -> String {
+pub(crate) fn counted(label: &str, n: usize) -> String {
     if n > 0 { format!("{label} ({n})") } else { label.to_string() }
 }
 
@@ -615,17 +457,17 @@ pub fn home_card(view: &HomeView) -> Card {
     let plural = |n: usize, one: &str, many: &str| if n == 1 { one.to_string() } else { many.to_string() };
     lines.extend(tree(vec![
         format!("Mode: <b>{mode}</b>"),
-        format!("Forensics: <b>{}</b> {} · <b>{}</b> {}", view.entities, plural(view.entities, "entity", "entities"), view.candidates, plural(view.candidates, "candidate", "candidates")),
+        format!("Forensics: <b>{}</b> {} · <b>{}</b> to check", view.entities, plural(view.entities, "trader", "traders"), view.candidates),
         format!("Copy: <b>{}</b> {} on auto · <b>{}</b> open {}", view.auto, plural(view.auto, "task", "tasks"), view.open, plural(view.open, "copy", "copies")),
     ]));
     if view.paused {
-        lines.push("⏸ Paused: no cards or copies until you resume.".to_string());
+        lines.push("⏸ Paused: no alerts or copies until you resume.".to_string());
     }
     if view.killed {
         lines.push("⛔ New copies are stopped by an admin.".to_string());
     }
     lines.push(String::new());
-    lines.push("Paste any Solana wallet to track it, or send <code>/track ADDRESS label</code>.".to_string());
+    lines.push("Paste a Solana wallet (or a list of them) to start a case.".to_string());
     lines.push(updated(view.now));
 
     let nav = |text: String, screen: &str| Button::callback(text, format!("m:{screen}"));
@@ -647,7 +489,7 @@ pub fn tools_card() -> Card {
         ephemeral: false,
         text: [head("🔎", "Tools"), hint("Tap one, then send the address.")].join("\n"),
         keyboard: vec![
-            vec![ask("➕ Track a wallet", "track"), ask("🔎 Find an entity", "find")],
+            vec![ask("➕ Track a wallet", "track"), ask("🔎 Find a trader", "find")],
             vec![ask("🔍 Look up a wallet", "wallet"), ask("🧭 Trail to an exchange", "trail")],
             vec![ask("🫧 Holder map", "map")],
         ],
@@ -692,12 +534,14 @@ pub fn prompt_text(key: &str) -> Option<(&'static str, &'static str, &'static st
         "slippage" => ("💧 Slippage", "Send basis points, like <code>300</code>, or <code>auto</code>.", "settings"),
         "entities" => ("🤝 Consensus entities", "Send how many entities must agree, from <code>2</code> to <code>20</code>.", "settings"),
         "window" => ("⏱ Consensus window", "Send minutes, from <code>1</code> to <code>1440</code>.", "settings"),
-        "track" => ("➕ Track a wallet", "Send the address, then a label if you like: <code>ADDRESS whale</code>.", "tools"),
-        "find" => ("🔎 Find an entity", "Send part of its label, its id like <code>E#3</code>, or one of its wallets.", "tools"),
+        "track" => ("➕ Track a wallet", "Send the address, and a name if you like: <code>ADDRESS whale</code>. Several addresses at once are audited together.", "tools"),
+        "find" => ("🔎 Find a trader", "Send part of its name, its id like <code>E#3</code>, or one of its wallets.", "tools"),
         "wallet" => ("🔍 Look up a wallet", "Send the address.", "tools"),
         "trail" => ("🧭 Trail to an exchange", "Send <code>ADDRESS [days] [min SOL]</code>.", "tools"),
         "map" => ("🫧 Holder map", "Send the token's mint address.", "tools"),
         "ask" => ("🧠 Ask", "Ask anything in plain words, like <code>who funded E#1, and where does it cash out?</code>", "forensics"),
+        // Ask about one trader: the question is sent with its id.
+        key if key.starts_with("ask:") => ("🧠 Ask about this trader", "Ask in plain words, like <code>which wallets pay its deposit address, newest first?</code>", "forensics"),
         // A custom amount in the "Follow a trader" wizard.
         key if key.starts_with("wz:") => match key.rsplit(':').next() {
             Some("fixed") => ("💲 Fixed amount", "Send the SOL for every copy, like <code>0.1</code>.", "copy"),
@@ -733,32 +577,49 @@ pub fn prompt_card(key: &str, now: Option<&str>, problem: Option<&str>) -> Card 
     }
     lines.push(String::new());
     lines.push(ask.to_string());
-    Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![vec![Button::callback("✖ Cancel", format!("m:{back}"))]] }
+    // Cancel gives back the screen the question was asked from.
+    let cancel = if let Some(id) = key.strip_prefix("ask:") {
+        format!("ev:{id}")
+    } else if let Some(service) = key.strip_prefix("exname:") {
+        format!("la:{service}")
+    } else {
+        format!("m:{back}")
+    };
+    Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![vec![Button::callback("✖ Cancel", cancel)]] }
 }
 
 pub fn help_card(is_admin: bool) -> Card {
     let mut lines = vec![
-        head("🛡", "Regnerus · commands"),
-        hint("Paste a Solana wallet to track it. Each tracked trader is an entity with a permanent id; the bot works out which other wallets are the same trader."),
+        head("🛡", "Regnerus · how it works"),
+        "Paste a wallet. The bot makes it a <b>trader</b> (E#1), finds who funded it and where it cashes out, and keeps every wallet that turns out to be the same person under that one id."
+            .to_string(),
         String::new(),
-        "<b>Tracking</b>".to_string(),
-        "<code>/track ADDRESS label</code> start tracking a wallet".to_string(),
-        "<code>/entities</code> · <code>/entity ID</code> · <code>/wallet ADDRESS</code>".to_string(),
-        "<code>/candidates</code> wallets waiting for a decision".to_string(),
+        "<b>A case, step by step</b>".to_string(),
+        "1. <b>Trader page</b>: funder, cash-outs, wallets to check.".to_string(),
+        "2. <b>Cash-outs</b>: each exchange, and the trader's own deposit address there.".to_string(),
+        "3. <b>Deposit address</b>: every wallet that pays in, by volume or newest first. Once watched (👁), a new wallet paying in is linked at once.".to_string(),
+        "4. <b>A wallet</b>: why it is suspected, its age, its behaviour, and ✅ / ❌ for admins.".to_string(),
+        hint("🔗 linked · 🟡 possible (40+ points, linked at 70 with a money link) · ⚪ weak · ❌ ruled out"),
+        String::new(),
+        "<b>Forensics</b>".to_string(),
+        "<code>ADDRESS</code> or <code>/track ADDRESS name</code> start a case · several addresses at once: an audit".to_string(),
+        "<code>/entities</code> traders · <code>/entity ID</code> one trader · <code>/wallet ADDRESS</code> one wallet".to_string(),
+        "<code>/candidates</code> wallets to check".to_string(),
         "<code>/trail ADDRESS [days] [min SOL]</code> follow the money to an exchange".to_string(),
         "<code>/map MINT</code> a token's largest holders, grouped".to_string(),
-        "<code>/rename ID label</code> · <code>/retire ID</code> · <code>/revive ID</code>".to_string(),
+        "<code>/rename ID name</code> · <code>/retire ID</code> · <code>/revive ID</code>".to_string(),
         String::new(),
         "<b>Copying</b>".to_string(),
         "<code>/follow ID off</code>, <code>cards</code> or <code>auto [SOL]</code>".to_string(),
-        "<code>/copy ID</code> one entity's copy settings: size, what to copy, filters".to_string(),
+        "<code>/copy ID</code> one trader's copy settings: size, what to copy, filters".to_string(),
         "<code>/settings</code> · <code>/set KEY VALUE</code> · <code>/live on</code> or <code>off</code>".to_string(),
         "<code>/positions</code> · <code>/close ID</code> · <code>/pnl</code> · <code>/paper</code>".to_string(),
         "<code>/wallets</code> · <code>/newwallet</code> · <code>/usewallet NAME</code>".to_string(),
-        "<code>/pause</code> · <code>/resume</code> your cards and copies".to_string(),
+        "<code>/pause</code> · <code>/resume</code> your alerts and copies".to_string(),
         String::new(),
         "<b>Status</b>".to_string(),
         "<code>/start</code> home · <code>/weights</code> · <code>/health</code> · <code>/budget</code>".to_string(),
+        hint("Anything else you send is a question for the AI, when one is set up."),
     ];
     if is_admin {
         lines.push(String::new());
@@ -803,252 +664,26 @@ pub fn users_card(accounts: &[Account]) -> Card {
     Card::text(lines.join("\n"))
 }
 
-// ---- identity: candidates, links, trails ----
+// ---- identity: lost traders, holder maps, consensus ----
 
 use crate::cluster::bubble::MapReport;
-use crate::identity::score::{CANDIDATE_AT, LINK_AT, Verdict, describe, family_cap};
 use crate::review::calibration::Table;
 use crate::trade::gate::Copyability;
-use crate::trail::walk::WalkReport;
 
-fn signed(points: i32) -> String {
+pub(crate) fn signed(points: i32) -> String {
     if points >= 0 { format!("+{points}") } else { format!("−{}", points.abs()) }
 }
 
-/// One row of evidence, with its points.
-fn evidence_line(row: &Evidence) -> String {
-    let mut line = format!("• {} <b>{}</b>", describe(&row.kind), signed(row.points));
-    if let Some(signature) = row.signatures.first().filter(|s| !s.is_empty()) {
-        line.push_str(&format!(" · {}", link(&tx_url(signature), "tx")));
-    }
-    line
-}
-
-/// The arithmetic behind a score: every row, then each family after its cap.
-fn arithmetic(rows: &[Evidence], verdict: &Verdict) -> Vec<String> {
-    let mut lines: Vec<String> = fold(rows.iter().filter(|r| !r.voided).map(evidence_line).collect());
-    let families: Vec<String> = verdict
-        .families
-        .iter()
-        .map(|(name, points)| match family_cap(name) {
-            Some(cap) => format!("{name} {} (cap {cap})", signed(*points)),
-            None => format!("{name} {}", signed(*points)),
-        })
-        .collect();
-    if !families.is_empty() {
-        lines.push(hint(&families.join(" · ")));
-    }
-    lines
-}
-
-/// `▰▰▰▰▰▰▱▱▱▱ 57`: a score against the link line.
-fn score_meter(score: i32) -> String {
-    bar(score.clamp(0, 100) as i64, 100)
-}
-
-/// "Possible new wallet": a wallet reached the candidate threshold.
-pub fn candidate_card(entity: &Entity, wallet: &Wallet, rows: &[Evidence], verdict: &Verdict) -> Card {
-    let mut lines = vec![
-        format!("🟡 <b>Possible new wallet</b> for <b>{}</b>", esc(&entity.tag())),
-        format!("{} · score <b>{}</b> {}", addr_link(&wallet.address), verdict.score, score_meter(verdict.score)),
-        hint(&format!("candidate at {CANDIDATE_AT}, linked at {LINK_AT}")),
-        String::new(),
-    ];
-    lines.extend(arithmetic(rows, verdict));
-    lines.push(String::new());
-    lines.push(if verdict.funding {
-        "It is watched from now on. Its trades send no cards until it is linked.".to_string()
-    } else {
-        "No funding signal yet: behaviour alone never links a wallet.".to_string()
-    });
-    lines.push(format!("<code>{}</code>", esc(&wallet.address)));
-    let a = &wallet.address;
-    Card {
-        ephemeral: false,
-        text: lines.join("\n"),
-        keyboard: vec![
-            vec![Button::callback("Confirm", format!("c:{a}")).success(), Button::callback("Not them", format!("n:{a}")).danger()],
-            vec![Button::callback("Review", format!("v:{a}")), Button::callback("Watch only", format!("w:{a}"))],
-        ],
-    }
-}
-
-/// "New wallet linked": proof, a score or an admin attached a wallet.
-pub fn linked_card(entity: &Entity, wallet: &Wallet, rows: &[Evidence], verdict: &Verdict) -> Card {
-    let how = match wallet.linked_by {
-        Some(LinkedBy::Proof) => "by proof: it paid into the entity's own exchange deposit address".to_string(),
-        Some(LinkedBy::Score) => format!("by score ({})", verdict.score),
-        Some(LinkedBy::Review) => format!("by score with the reviewer's vote ({}); cards only until something else agrees", verdict.score),
-        Some(LinkedBy::Admin) => "by an admin".to_string(),
-        _ => "as its root".to_string(),
-    };
-    let mut lines = vec![format!("🔗 <b>New wallet linked</b> to <b>{}</b>", esc(&entity.tag())), format!("{} · {how}", addr_link(&wallet.address)), String::new()];
-    lines.extend(arithmetic(rows, verdict));
-    lines.push(String::new());
-    lines.push("Its trades now count as the entity's.".to_string());
-    lines.push(format!("<code>{}</code>", esc(&wallet.address)));
-    let a = &wallet.address;
-    Card {
-        ephemeral: false,
-        text: lines.join("\n"),
-        keyboard: vec![vec![
-            Button::callback("Why", format!("y:{a}")),
-            Button::callback("Unlink", format!("n:{a}")).danger(),
-            Button::callback(format!("E#{}", entity.id), format!("e:{}", entity.id)),
-        ]],
-    }
-}
-
-/// Wallets waiting for a decision, highest score first, a page at a time;
-/// a tap opens the case file.
-pub fn candidates_card(rows: &[(Wallet, Option<Entity>)], page: usize) -> Card {
-    if rows.is_empty() {
-        return Card::text(format!("{}\n{}", head("🟡", "Candidates"), hint("No candidates. A wallet becomes one when its evidence adds up to 40.")));
-    }
-    let (page, pages) = page_bounds(rows.len(), page);
-    let mut lines = vec![head("🟡", &format!("Candidates ({})", rows.len())), hint("highest score first · tap one to open its case file"), String::new()];
-    let mut buttons = Vec::new();
-    for (wallet, entity) in &rows[page * PAGE_SIZE..((page + 1) * PAGE_SIZE).min(rows.len())] {
-        let owner = entity.as_ref().map(|e| esc(&e.tag())).unwrap_or_else(|| "no entity".to_string());
-        lines.push(format!("• {} · {} · {owner} {}", addr_link(&wallet.address), wallet.score, score_meter(wallet.score)));
-        let to = wallet.entity_id.map(|id| format!(" → E#{id}")).unwrap_or_default();
-        buttons.push(Button::callback(format!("🟡 {} · {}{to}", short(&wallet.address), wallet.score), format!("y:{}", wallet.address)));
-    }
-    let mut keyboard = pairs(buttons);
-    let nav = page_row("candidates", page, pages);
-    if !nav.is_empty() {
-        keyboard.push(nav);
-    }
-    Card { ephemeral: false, text: lines.join("\n"), keyboard }
-}
-
-/// "Entity lost": quiet for days and no successor in sight.
+/// A trader quiet for days, with no new wallet in sight.
 pub fn lost_card(entity: &Entity, quiet_days: i64) -> Card {
     Card {
         ephemeral: false,
-        text: format!(
-            "⚪ <b>{}</b> has gone quiet\nIt has been quiet for {quiet_days} days and no candidate wallet has turned up.\n{}",
-            esc(&entity.tag()),
-            hint("It may have moved somewhere the trail does not reach.")
-        ),
-        keyboard: vec![vec![Button::callback("Retire", format!("x:{}", entity.id)).danger(), Button::callback("Keep watching", format!("k:{}", entity.id))]],
+        text: format!("⚪ <b>{}</b> went quiet\nNo trades for {quiet_days} days, and no new wallet to check.\n{}", esc(&entity.tag()), hint("It may have moved where the trail does not reach.")),
+        keyboard: vec![
+            vec![Button::callback("Retire", format!("x:{}", entity.id)).danger(), Button::callback("Keep watching", format!("k:{}", entity.id))],
+            vec![Button::callback(format!("👤 E#{}", entity.id), format!("ev:{}", entity.id))],
+        ],
     }
-}
-
-pub fn deposits_lines(deposits: &[DepositAddr]) -> Vec<String> {
-    if deposits.is_empty() {
-        return Vec::new();
-    }
-    let mut lines = vec![format!("<b>Deposit addresses ({})</b>", deposits.len())];
-    for deposit in deposits.iter().take(8) {
-        let (icon, what) = match deposit.status {
-            DepositStatus::Qualified => ("🪤", "tripwire"),
-            DepositStatus::Pending => ("🧭", "lead from a walk"),
-            DepositStatus::Rejected => ("✕", "too many senders"),
-        };
-        lines.push(format!("{icon} {} · {} · {} · {what}", addr_link(&deposit.address), esc(&deposit.exchange), count(deposit.senders, "sender", "senders")));
-    }
-    lines
-}
-
-/// The brain's answer to a question. Its words are escaped, never read as HTML.
-pub fn brain_card(answer: &str) -> Card {
-    let answer: String = answer.chars().take(3_500).collect();
-    let text = format!("🧠 {}\n\n{}", esc(&answer), hint("Investigation notes, not evidence: links come only from funding evidence, proof or an admin."));
-    Card { ephemeral: false, text, keyboard: vec![vec![Button::callback("🏠 Home", "m:home")]] }
-}
-
-/// Exchanges offered as buttons when a deposit address needs its exchange
-/// named. A button's data carries the index, so the order is fixed.
-pub const EXCHANGES: &[&str] = &["Binance", "Bybit", "OKX", "Coinbase", "Kraken", "KuCoin", "Bitget", "Gate", "MEXC"];
-
-/// Asks the admins which exchange a deposit address belongs to. The answer
-/// labels the address it sweeps to (the exchange's hot wallet, nobody's
-/// wallet), and the deposit address (the trader's own) becomes a tripwire.
-pub fn label_ask_card(service: &str, deposit: &str, entity: EntityId) -> Card {
-    let text = [
-        "🏦 <b>Which exchange is this deposit address at?</b>".to_string(),
-        format!("E#{entity}'s money went into {}. That address sweeps everything it gets on to {}, which is busy and pays many wallets: the way an exchange deposit address empties into the exchange's hot wallet.", addr_link(deposit), addr_link(service)),
-        String::new(),
-        format!("Pick the exchange and {} becomes E#{entity}'s tripwire: whoever pays into it later is linked. The hot wallet is labelled as the exchange's and is never anyone's wallet.", addr_link(deposit)),
-        hint(&format!("Check both on Solscan first. Until then the deposit address is a lead: its senders get evidence, not links. Typed: /label {service} cex_hot NAME")),
-    ]
-    .join("\n");
-    let mut keyboard: Vec<Vec<Button>> =
-        EXCHANGES.chunks(3).enumerate().map(|(row, names)| names.iter().enumerate().map(|(i, name)| Button::callback(*name, format!("lx:{service}:{}", row * 3 + i))).collect()).collect();
-    keyboard.push(vec![Button::callback("✏️ Other…", format!("lo:{service}")), Button::callback("🚫 Not an exchange", format!("ln:{service}"))]);
-    keyboard.push(vec![Button::url("Deposit on Solscan", account_url(deposit)), Button::url("Hot wallet on Solscan", account_url(service))]);
-    keyboard.push(vec![Button::callback(format!("E#{entity}"), format!("e:{entity}"))]);
-    Card { ephemeral: false, text, keyboard }
-}
-
-/// The result of a grandfunder walk.
-pub fn walk_card(report: &WalkReport, entity: Option<EntityId>, tagged: usize, proposed: usize) -> Card {
-    let filter = if report.min_lamports == 0 { "volume-weighted flows".to_string() } else { format!("flows of {} and up", sol_text(report.min_lamports)) };
-    let title = if report.scan { "🔎 <b>Scan of" } else { "🧭 <b>Trail of" };
-    let mut lines = vec![
-        format!("{title} {}</b>", addr_link(&report.target)),
-        hint(&format!("{} days · {filter} · {} read · {} spent", report.days, count(report.visited, "wallet", "wallets"), count(report.credits, "credit", "credits"))),
-    ];
-    if let Some(why) = &report.cut_short {
-        lines.push(format!("⚠️ Stopped at {why}: the trail may go further."));
-    }
-    if report.deposits.is_empty() && report.withdrawals.is_empty() {
-        lines.push(String::new());
-        lines.push("No exchange was reached inside these limits.".to_string());
-    }
-    if !report.deposits.is_empty() {
-        section(&mut lines, "Exchange deposit addresses reached");
-        for found in report.deposits.iter().take(10) {
-            let (icon, personal) = if found.personal { ("🎯", "personal") } else { ("👥", "too many senders to be one person's") };
-            let exchange = if found.unnamed.is_some() { "an unnamed service".to_string() } else { esc(&found.exchange) };
-            lines.push(format!("{icon} {} · {exchange} · {} away · {} · {personal}", addr_link(&found.address), count(found.hops, "hop", "hops"), count(found.senders.len(), "sender", "senders")));
-        }
-    }
-    if !report.withdrawals.is_empty() {
-        section(&mut lines, "Funded from an exchange");
-        for (wallet, exchange, amount) in report.withdrawals.iter().take(10) {
-            lines.push(format!("• {} ← {} · {}", addr_link(wallet), esc(exchange), amount_text(*amount)));
-        }
-    }
-    if !report.successors.is_empty() {
-        section(&mut lines, "Wallets it funded first");
-        for (wallet, _, amount) in report.successors.iter().take(10) {
-            lines.push(format!("🆕 {} · {} · its first funds ever", addr_link(wallet), amount_text(*amount)));
-        }
-        if proposed > 0 {
-            lines.push(hint(&format!("{} proposed as {}: successors or the trader's other wallets.", count(proposed, "wallet", "wallets"), if proposed == 1 { "a candidate" } else { "candidates" })));
-        }
-    }
-    if !report.untouched.is_empty() {
-        section(&mut lines, "Funded first, untouched");
-        for (address, _, amount, _) in report.untouched.iter().take(10) {
-            lines.push(format!("⏳ {} · {} · nothing has left it", addr_link(address), amount_text(*amount)));
-        }
-        lines.push(hint("A wallet not used yet, or a deposit address its exchange has not swept: watching, and the first movement decides."));
-    }
-    if !report.edges.is_empty() {
-        section(&mut lines, "Largest flows followed");
-        // Nearest first, then largest: the target's own flows lead.
-        let mut edges = report.edges.clone();
-        edges.sort_by_key(|(_, _, amount, hops)| (*hops, std::cmp::Reverse((amount.lamports, amount.usd_raw))));
-        lines.extend(fold(edges.iter().take(8).map(|(from, to, amount, _)| format!("• {} → {} · {}", addr_link(from), addr_link(to), amount_text(*amount))).collect()));
-    }
-    lines.push(String::new());
-    lines.push(match (entity, tagged) {
-        (Some(id), 0) => format!("The wallet belongs to E#{id}. Nothing new was tagged."),
-        (Some(id), n) => format!(
-            "✅ Tagged {} for E#{id}. An address the wallet paid into itself is a tripwire; ones further along the trail are leads, and their senders became evidence, not links.",
-            count(n, "deposit address", "deposit addresses")
-        ),
-        (None, _) => hint("The wallet is not linked to an entity, so nothing was tagged. Track it first to turn deposit addresses into tripwires."),
-    });
-    let mut row = vec![Button::url("Solscan", account_url(&report.target))];
-    match entity {
-        Some(id) => row.push(Button::callback(format!("E#{id}"), format!("e:{id}"))),
-        None => row.push(Button::callback("Track", format!("a:{}", report.target))),
-    }
-    Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![row] }
 }
 
 fn share(amount: u64, supply: u64) -> String {
@@ -1198,25 +833,25 @@ pub struct ForensicsView {
     pub brain: bool,
 }
 
-/// Forensics: everything about who is who.
+/// Forensics: who is who. Paste a wallet to start a case; the lists are
+/// the cases already open.
 pub fn forensics_card(view: &ForensicsView) -> Card {
-    let mut lines = vec![head("🔎", "Forensics"), hint("Paste a wallet to track it, or ask anything in plain words.")];
+    let mut lines = vec![head("🔎", "Forensics"), hint("Paste a wallet, or a list of them: each becomes a case. Or ask anything in plain words.")];
     lines.extend(tree(vec![
-        format!("Entities: <b>{}</b> · Candidates: <b>{}</b>", view.entities, view.candidates),
-        format!("Deposit addresses: <b>{}</b> tripwires · <b>{}</b> waiting for a name", view.tripwires, view.unnamed),
+        format!("Traders: <b>{}</b> · to check: <b>{}</b>", view.entities, view.candidates),
+        format!("Deposit addresses: <b>{}</b> watched · <b>{}</b> waiting for an exchange name", view.tripwires, view.unnamed),
     ]));
     let ask = |text: &str, key: &str| Button::callback(text, format!("p:{key}"));
     let nav = |text: String, screen: &str| Button::callback(text, format!("m:{screen}"));
-    let mut last = vec![ask("🔎 Find an entity", "find")];
+    let mut keyboard = vec![vec![nav(counted("👥 Traders", view.entities), "entities"), nav(counted("🟡 To check", view.candidates), "candidates")]];
+    if view.unnamed > 0 {
+        keyboard.push(vec![nav(format!("❓ Name exchanges ({})", view.unnamed), "unnamed")]);
+    }
+    let mut last = vec![ask("🔎 Find", "find")];
     if view.brain {
         last.push(ask("🧠 Ask", "ask"));
     }
-    let keyboard = vec![
-        vec![nav(counted("📋 Entities", view.entities), "entities"), nav(counted("🟡 Candidates", view.candidates), "candidates")],
-        vec![ask("➕ Track a wallet", "track"), ask("🔍 Look up a wallet", "wallet")],
-        vec![ask("🧭 Trail to an exchange", "trail"), ask("🫧 Holder map", "map")],
-        last,
-    ];
+    keyboard.extend([vec![ask("➕ Track a wallet", "track"), ask("🔍 Look up a wallet", "wallet")], vec![ask("🧭 Trail to an exchange", "trail"), ask("🫧 Holder map", "map")], last]);
     Card { ephemeral: false, text: lines.join("\n"), keyboard }
 }
 
@@ -1265,7 +900,7 @@ fn wizard_nav(back: Option<u8>) -> Vec<Button> {
 
 /// Step 1: who to copy.
 pub fn wizard_trader_card(entities: &[Entity]) -> Card {
-    let mut lines = vec![head("👤", "Step 1/5 · Trader"), "Who do you want to copy? Each is an entity: every wallet proven to be theirs is copied too.".to_string()];
+    let mut lines = vec![head("👤", "Step 1/5 · Trader"), "Who do you want to copy? Every wallet proven to be theirs is copied too.".to_string()];
     if entities.is_empty() {
         lines.push(String::new());
         lines.push(hint("Nobody tracked yet. Paste a wallet to track it, then come back."));
@@ -1565,7 +1200,7 @@ pub fn bait_card(entity: &Entity, wallet: &str, mint: &str) -> Card {
     Card {
         ephemeral: false,
         text: format!(
-            "🚩 <b>{}</b> is flagged as <b>bait</b>\nA wallet tied to it, {}, sold {} minutes after the entity bought it. Auto-copy of this entity is stopped.\n{}",
+            "🚩 <b>{}</b> is flagged as <b>bait</b>\nA wallet tied to it, {}, sold {} minutes after the trader bought it. Auto-copy of this trader is stopped.\n{}",
             esc(&entity.tag()),
             addr_link(wallet),
             mint_link(mint),

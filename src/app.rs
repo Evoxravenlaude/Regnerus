@@ -55,6 +55,10 @@ impl Recent {
     }
 }
 
+/// Alerts held for a case card: each alert's line, and the alert itself in
+/// case the card cannot take them.
+pub(crate) type Held = Vec<(String, crate::bot::telegram::Card)>;
+
 /// A question the bot asked with a button and is waiting on: the next plain
 /// message from that user is the answer. `message_id` is the card the
 /// question replaced, which the answer redraws.
@@ -127,6 +131,14 @@ pub struct App {
     /// Signal cards that went out merged with others, by signal: their
     /// updates are sent as new cards.
     pub(crate) merged_cards: Mutex<std::collections::BTreeMap<i64, Vec<i64>>>,
+    /// A card about to go out that a scan will redraw when it finishes, by
+    /// user: noted with its message id once sent. See `bot::investigate`.
+    pub(crate) pending_anchor: Mutex<HashMap<i64, String>>,
+    /// Tells audits started in the same second apart.
+    pub(crate) batch_seq: std::sync::atomic::AtomicU64,
+    /// Alerts held while a pasted wallet's scan runs, by (user, trader): the
+    /// scan's card lists them instead of a message each. See `hold_for_case`.
+    pub(crate) quiet: Mutex<HashMap<(i64, i64), Held>>,
 }
 
 impl App {
@@ -166,6 +178,9 @@ impl App {
             notifier,
             pending_cards: Mutex::new(HashMap::new()),
             merged_cards: Mutex::new(std::collections::BTreeMap::new()),
+            pending_anchor: Mutex::new(HashMap::new()),
+            batch_seq: std::sync::atomic::AtomicU64::new(0),
+            quiet: Mutex::new(HashMap::new()),
         })
     }
 

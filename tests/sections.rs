@@ -41,11 +41,11 @@ async fn home_has_a_door_for_forensics_and_one_for_copy_trading() {
     assert!(buttons.contains(&("🔎 Forensics".to_string(), "m:forensics".to_string())), "{buttons:?}");
     assert!(buttons.contains(&("📈 Copy trading".to_string(), "m:copy".to_string())), "{buttons:?}");
     let home = h.tg.last_to(ADMIN);
-    assert!(home.contains("Forensics: <b>1</b> entity · <b>0</b> candidates") && home.contains("Copy: <b>0</b> tasks on auto"), "{home}");
+    assert!(home.contains("Forensics: <b>1</b> trader · <b>0</b> to check") && home.contains("Copy: <b>0</b> tasks on auto"), "{home}");
 
     h.press(ADMIN, "m:forensics", 5).await;
     let (text, buttons) = last_edit(&h);
-    assert!(text.contains("Forensics") && text.contains("Paste a wallet to track it"), "{text}");
+    assert!(text.contains("Forensics") && text.contains("Paste a wallet, or a list of them"), "{text}");
     for data in ["m:entities", "m:candidates", "p:track", "p:wallet", "p:trail", "p:map", "p:find", "m:home"] {
         assert!(has(&buttons, data), "missing {data} in {buttons:?}");
     }

@@ -6,18 +6,19 @@
 pub mod back;
 pub mod dormant;
 pub mod exit;
+pub mod payers;
 pub mod service;
 pub mod unnamed;
 pub mod walk;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use crate::app::App;
 use crate::chain::solana::rpc::{RpcError, SignatureInfo};
-use crate::chain::solana::tx::{Classified, ParsedTx, TradeCore, USDC_MINT, USDT_MINT, classify};
+use crate::chain::solana::tx::{Classified, ParsedTx, TradeCore, USDC_MINT, USDT_MINT, classify, fingerprint};
 use crate::model::*;
 use crate::obs::budget::Lane;
 use crate::store::StoreError;
@@ -47,6 +48,8 @@ pub struct Sample {
     pub credits: u64,
     /// The oldest signature listed: the wallet's first ever when `complete`.
     pub oldest: Option<String>,
+    /// Trading apps its trades were made with (FOMO, say), and how often.
+    pub apps: BTreeMap<String, usize>,
 }
 
 impl Sample {
@@ -154,6 +157,10 @@ impl App {
             "map" => self.job_map(&job).await,
             "review" => self.job_review(&job).await,
             "dormant" => self.job_dormant(&job).await,
+            "born" => {
+                self.wallet_born(&job.subject).await;
+                Ok(JobEnd::Done)
+            }
             other => Err(JobError::Failed(format!("unknown job kind {other}"))),
         };
         let outcome = match result {
@@ -210,7 +217,12 @@ impl App {
         let Some(raw) = self.rpc.get_transaction(&row.signature, lane).await? else { return Ok(()) };
         let Some(tx) = ParsedTx::from_value(&raw) else { return Ok(()) };
         match classify(&tx, address) {
-            Classified::Trade(trade) => sample.trades.push(trade),
+            Classified::Trade(trade) => {
+                if let Some(app) = fingerprint(&tx, address, &|a| self.labels.get(a)).app {
+                    *sample.apps.entry(app).or_insert(0) += 1;
+                }
+                sample.trades.push(trade);
+            }
             Classified::Transfers(found) => {
                 for core in found {
                     if self.labels.is_class(&core.counterparty, LabelClass::Tip) || is_dust(core.mint.as_deref(), core.amount_raw) {

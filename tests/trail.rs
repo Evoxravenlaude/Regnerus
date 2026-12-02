@@ -297,8 +297,19 @@ async fn paying_into_the_same_deposit_address_is_proof_and_the_address_becomes_a
     use regnerus::chain::solana::stream::AddressSource;
     let watched = h.app.addresses().await;
     assert!(watched.contains(&deposit) && watched.contains(&sibling) && watched.contains(&WALLET.to_string()), "{watched:?}");
-    let card = h.say(ADMIN, "/entity 1").await;
-    assert!(card[0].contains("<b>Deposit addresses (1)</b>") && card[0].contains("Binance · 2 senders · tripwire"), "{}", card[0]);
+    // The trader page leads with where it cashes out: the exchange, then its deposit address.
+    let card = h.say(ADMIN, "/entity 1").await.remove(0);
+    for part in ["<b>🏦 Cash-outs</b>", "<b>Binance</b>", &regnerus::util::short(&deposit), "👁 watched · 2 payers · 8 SOL"] {
+        assert!(card.contains(part), "missing {part:?} in:\n{card}");
+    }
+    assert!(h.tg.last_buttons(ADMIN).contains(&(format!("👁 Binance · {}", regnerus::util::short(&deposit)), format!("dp:{deposit}:v:e1"))));
+    // Its deposit address: every payer, by volume, with what each paid.
+    h.press(ADMIN, &format!("dp:{deposit}:v:e1"), 50).await;
+    let screen = h.tg.edits().pop().unwrap().2;
+    for part in ["📥 <b>Deposit address</b>", "Binance", "👁 watched", "<b>Payers (2)</b> · by volume", "5 SOL · 1 payment", "3 SOL · 1 payment", "📋 Addresses"] {
+        assert!(screen.contains(part), "missing {part:?} in:\n{screen}");
+    }
+    assert!(screen.find(&regnerus::util::short(WALLET)) < screen.find(&regnerus::util::short(&sibling)), "the larger payer first:\n{screen}");
 
     // Weeks later a wallet nobody has seen pays in. That is the new-wallet alert.
     h.tg.clear();
@@ -308,8 +319,13 @@ async fn paying_into_the_same_deposit_address_is_proof_and_the_address_becomes_a
     settle().await;
     let wallet = h.store.wallet(&stranger).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.linked_by), (WalletState::Linked, Some(LinkedBy::Proof)));
-    assert!(h.tg.last_to(ADMIN).contains("New wallet linked"));
+    let alert = h.tg.last_to(ADMIN);
+    assert!(alert.contains("New wallet linked") && alert.contains("it paid into deposit address") && alert.contains("at Binance"), "{alert}");
     assert_eq!(h.app.proof_count().await, 2);
+    // The payment is on the deposit's book: the newest payer, and the largest.
+    let book = h.app.payer_book(&deposit).await.unwrap();
+    assert_eq!(book.by_volume(None)[0].wallet, stranger);
+    assert_eq!((book.by_volume(None)[0].lamports, book.by_volume(None)[0].txs), (7 * SOL, 1));
     // The sweep out of the deposit address is not a payment in: no proof for the exchange.
     assert_eq!(h.app.process_signature(&deposit, "sigSweep2", true, false).await, Outcome::Transfers(0));
     assert_eq!(h.store.wallet(&hot()).await.unwrap(), None);
@@ -321,6 +337,9 @@ async fn paying_into_the_same_deposit_address_is_proof_and_the_address_becomes_a
     assert!(h.app.backfill_all().await >= 1);
     settle().await;
     assert_eq!(h.store.wallet(&late).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
+    // How new each new payer is: looked up off the stream, one listing each.
+    h.work().await;
+    assert!(h.app.born(&stranger).await.is_some() && h.app.born(&late).await.is_some());
 
     // The entity's own later deposits to it are recorded for hop matching, not re-inspected.
     h.rpc.transfer(WALLET, &deposit, 4 * SOL, "sigDepositAgain", T0 + 9_500);
@@ -393,7 +412,7 @@ async fn an_address_with_many_senders_is_not_a_personal_deposit_address() {
     assert!(h.tg.sent().is_empty());
     use regnerus::chain::solana::stream::AddressSource;
     assert!(!h.app.addresses().await.contains(&processor), "not a tripwire");
-    assert!(h.say(ADMIN, "/entity 1").await[0].contains("too many senders"));
+    assert!(h.say(ADMIN, "/entity 1").await[0].contains("1 address paid by too many wallets to be its own"));
 }
 
 #[tokio::test]
@@ -570,17 +589,20 @@ async fn the_walk_follows_the_largest_flows_to_an_exchange_and_tags_what_it_find
 
     let card = h.tg.last_to(FRIEND);
     for part in [
-        "Trail of",
-        "Exchange deposit addresses reached",
-        "Binance · 1 hop away · 2 senders · personal",
-        "Binance · 2 hops away · 2 senders · personal",
-        "Funded from an exchange",
-        "← Binance · 20 SOL",
-        "Largest flows followed",
-        "Tagged 2 deposit addresses for E#1",
+        "🧭 <b>Trail</b> of",
+        "<b>🏦 Binance</b>",
+        &format!("{}</a> · direct · 2 payers · 14 SOL", regnerus::util::short(&near_deposit)),
+        &format!("{}</a> · 2 hops · 2 payers · 14 SOL", regnerus::util::short(&far_deposit)),
+        "💸 From Binance:",
+        "got 20 SOL",
+        "<blockquote expandable>Flows followed",
+        "✅ Saved to E#1: 2 deposit addresses.",
     ] {
         assert!(card.contains(part), "missing {part:?} in:\n{card}");
     }
+    // The nearest deposit address first, under its exchange.
+    assert!(card.find(&regnerus::util::short(&near_deposit)) < card.find(&regnerus::util::short(&far_deposit)), "{card}");
+    assert!(h.tg.last_buttons(FRIEND).contains(&(format!("📥 {}", regnerus::util::short(&near_deposit)), format!("dp:{near_deposit}:v:e1"))));
     assert!(!card.contains(&regnerus::util::short(&addr(66))), "flows under the filter are not followed:\n{card}");
 
     // The address the target paid into itself: a tripwire, and its co-sender is linked by proof.
@@ -604,7 +626,7 @@ async fn the_walk_follows_the_largest_flows_to_an_exchange_and_tags_what_it_find
     h.tg.clear();
     h.say(FRIEND, &format!("/trail {other_sender}")).await;
     h.work().await;
-    assert!(h.tg.last_to(FRIEND).contains("not linked to an entity, so nothing was tagged"), "{}", h.tg.last_to(FRIEND));
+    assert!(h.tg.last_to(FRIEND).contains("Not tracked, so nothing was saved"), "{}", h.tg.last_to(FRIEND));
     assert!(h.say(FRIEND, &format!("/trail {}", hot())).await[0].contains("labelled as a service"));
     assert!(h.say(FRIEND, "/trail nope").await[0].contains("Usage"));
 }
@@ -635,31 +657,57 @@ async fn a_walk_follows_small_dollar_flows_to_a_deposit_address() {
     assert!(reply[0].contains("volume-weighted"), "{}", reply[0]);
     h.work().await;
     let card = h.tg.last_to(ADMIN);
-    for part in ["volume-weighted flows", "Bybit · 1 hop away · 2 senders · personal", "$1.50", "Tagged 1 deposit address for E#1"] {
+    for part in ["volume-weighted", "<b>🏦 Bybit</b>", "· direct · 2 payers · $3.50", "Saved to E#1: 1 deposit address."] {
         assert!(card.contains(part), "missing {part:?} in:\n{card}");
     }
+    // The few dollars each paid are on the deposit address's book.
+    let book = h.app.payer_book(&deposit).await.unwrap();
+    let paid: Vec<(String, u64)> = book.by_volume(None).iter().map(|p| (p.wallet.clone(), p.usd_raw)).collect();
+    assert_eq!(paid, vec![(sibling.clone(), 2_000_000), (WALLET.to_string(), 1_500_000)]);
     assert_eq!(h.store.deposit(&deposit).await.unwrap().unwrap().status, DepositStatus::Qualified);
     assert_eq!(h.store.wallet(&sibling).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
 }
 
+/// The id the fake Telegram gave the message whose text holds `marker`.
+fn message_id_of(h: &Harness, marker: &str) -> i64 {
+    let sends: Vec<serde_json::Value> = h.tg.calls.lock().iter().filter(|(m, _)| m == "sendMessage" || m == "sendPhoto").map(|(_, p)| p.clone()).collect();
+    let at = sends.iter().position(|p| p["text"].as_str().is_some_and(|t| t.contains(marker))).expect("the message was sent");
+    at as i64 + 1
+}
+
 #[tokio::test]
-async fn tracking_a_wallet_scans_it_and_reports_its_deposit_address() {
+async fn tracking_a_wallet_scans_it_and_the_scan_lands_on_the_same_card() {
     let h = harness_with(&[("SCAN_ON_TRACK", "on")]);
     h.label(&hot(), LabelClass::CexHot, "Bybit");
     let (deposit, sibling) = small_dollar_trail(&h, &hot());
     let reply = h.say(ADMIN, WALLET).await;
-    assert!(reply.join("\n").contains("A scan of its trail"), "the tracking reply says a scan is coming: {reply:?}");
+    assert!(reply[0].contains("Scanning its trail") && !reply[0].contains("Cash-outs: not scanned"), "the tracking reply says a scan is coming: {reply:?}");
+    let card_id = message_id_of(&h, "Tracking started");
+    // A friend follows the same trader.
+    h.store.upsert_account(FRIEND, "friend", false, T0).await.unwrap();
+    h.store.set_follow(FRIEND, 1, FollowMode::Cards).await.unwrap();
 
     // The scan waits a minute, after the trace-back.
     h.advance(30);
     h.work().await;
-    assert!(!h.inbox(ADMIN).contains("Scan of"));
+    assert!(!h.inbox(ADMIN).contains("Scan of") && h.tg.edits().is_empty());
     h.advance(40);
     h.work().await;
-    let card = h.tg.last_to(ADMIN);
-    for part in ["🔎 <b>Scan of", "30 days", "Bybit · 1 hop away · 2 senders · personal", "Tagged 1 deposit address for E#1"] {
+    // One wallet, one message: the card the paste got now shows what the scan found.
+    let (chat, id, card) = h.tg.edits().pop().expect("the card is redrawn");
+    assert_eq!((chat, id), (ADMIN, card_id));
+    // To check: the wallet that funded it (a possible parent), and the address it
+    // funded with 3.20 USDC that has not moved money yet.
+    for part in ["✅ <b>Trail scanned.</b>", "<b>🏦 Cash-outs</b>", "<b>Bybit</b>", "👁 watched · 2 payers · $3.50", "🟡 To check: <b>1</b> · ⏳ funded, not used: 1"] {
         assert!(card.contains(part), "missing {part:?} in:\n{card}");
     }
+    assert!(!card.contains("Scanning its trail"), "{card}");
+    // What the scan turned up is listed on the card, not sent as alerts of their own.
+    assert!(card.contains(&format!("• 🔗 <a href=\"https://solscan.io/account/{sibling}\">{}</a> linked: it paid into its deposit address", regnerus::util::short(&sibling))), "{card}");
+    let sent = h.tg.sent_to(ADMIN);
+    assert!(sent.iter().all(|t| !t.contains("Scan of") && !t.contains("Trail of") && !t.contains("New wallet linked")), "no second card about the same wallet: {sent:?}");
+    // A follower who did not paste it still gets the alert as it happens.
+    assert!(h.tg.sent_to(FRIEND).iter().any(|t| t.contains("New wallet linked")), "{:?}", h.tg.sent_to(FRIEND));
     assert_eq!(h.store.deposit(&deposit).await.unwrap().unwrap().status, DepositStatus::Qualified);
     assert_eq!(h.store.wallet(&sibling).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
     // Off by default in the other tests, and off when turned off.
@@ -668,6 +716,44 @@ async fn tracking_a_wallet_scans_it_and_reports_its_deposit_address() {
     h.advance(120);
     h.work().await;
     assert!(!h.inbox(ADMIN).contains("Scan of"));
+}
+
+#[tokio::test]
+async fn a_pasted_list_is_one_audit_card_that_fills_in_as_scans_land() {
+    let h = harness_with(&[("SCAN_ON_TRACK", "on")]);
+    h.label(&hot(), LabelClass::CexHot, "Bybit");
+    let (_, sibling) = small_dollar_trail(&h, &hot());
+    h.say(ADMIN, &format!("/track {OTHER} known")).await;
+    // Its scan has landed (it found nothing) before the list is pasted.
+    h.advance(70);
+    h.work().await;
+    let pasted = format!("1. {WALLET}\n2. {OTHER}\n3. {}\n{WALLET}", hot());
+    let reply = h.say(ADMIN, &pasted).await;
+    assert_eq!(reply.len(), 1, "one card for the list: {reply:?}");
+    for part in ["📋 <b>Audit · 3 wallets</b>", "1. 🆕", "→ <b>E#2 FwyS…Mcb4</b> · ⏳ scanning", "2. 👤", "→ <b>E#1 known</b> · no cash-out found", "3. 🏦", "Bybit hot wallet · skipped"]
+    {
+        assert!(reply[0].contains(part), "missing {part:?} in:\n{}", reply[0]);
+    }
+    let buttons = h.tg.last_buttons(ADMIN);
+    assert!(buttons.iter().any(|(t, d)| t == "1 · E#2" && d.starts_with("ev:2:b")), "{buttons:?}");
+    let audit_id = message_id_of(&h, "Audit");
+    h.advance(70);
+    h.work().await;
+    let (_, id, card) = h.tg.edits().into_iter().rfind(|(_, _, t)| t.contains("Audit")).expect("the audit is redrawn");
+    assert_eq!(id, audit_id);
+    assert!(card.contains("→ <b>E#2 FwyS…Mcb4</b> · 🏦 Bybit 👁") && !card.contains("scanning"), "{card}");
+    // What the scans turned up is listed on the audit under its trader, not sent one by one.
+    assert!(card.contains("<b>Found</b> (1)") && card.contains(&format!("• E#2: 🔗 <a href=\"https://solscan.io/account/{sibling}\">")), "{card}");
+    assert!(h.tg.sent_to(ADMIN).iter().all(|t| !t.contains("New wallet linked")), "{:?}", h.tg.sent_to(ADMIN));
+    // A trader opened from the audit comes back to it.
+    let open = buttons.iter().find(|(t, _)| t == "1 · E#2").unwrap().1.clone();
+    h.press(ADMIN, &open, audit_id).await;
+    let page = h.tg.edits().pop().unwrap().2;
+    assert!(page.contains("<b>E#2 FwyS…Mcb4</b>"), "{page}");
+    let back = h.tg.of("editMessageText").pop().unwrap()["reply_markup"].to_string();
+    assert!(back.contains("« Audit") && back.contains(&open["ev:2:".len()..].replace('b', "bt:")), "{back}");
+    // A question that names two wallets is a question, not a list.
+    assert!(regnerus::bot::investigate::wallet_list(&format!("is {WALLET} the same as {sibling}?")).is_none());
 }
 
 #[tokio::test]
@@ -690,7 +776,9 @@ async fn a_deposit_address_swept_to_an_unnamed_service_is_a_lead_until_the_servi
     assert_eq!((wallet.state, wallet.score), (WalletState::Seen, 35), "a lead, not a link");
     assert_eq!(kinds_of(&h.store.evidence_of_wallet(&sibling).await.unwrap()), vec![(kind::SHARED_SINK, 35)]);
     let inbox = h.inbox(ADMIN);
-    assert!(inbox.contains("Which exchange is this deposit address at?") && inbox.contains(&format!("/label {svc} cex_hot NAME")), "{inbox}");
+    assert!(inbox.contains("Which exchange is this deposit address at?") && inbox.contains(&regnerus::util::short(&deposit)), "{inbox}");
+    assert!(!inbox.contains("cex_hot NAME"), "no command to copy: the buttons do it");
+    assert!(h.tg.buttons_of(ADMIN, "Which exchange").contains(&("📥 Payers".to_string(), format!("dp:{deposit}:v"))));
     // Asked once per service, however often it is reached.
     h.say(ADMIN, &format!("/trail {WALLET}")).await;
     h.work().await;
@@ -698,7 +786,7 @@ async fn a_deposit_address_swept_to_an_unnamed_service_is_a_lead_until_the_servi
 
     // The admin checks it and names it: the deposit the entity paid into itself becomes proof.
     let reply = h.say(ADMIN, &format!("/label {svc} cex_hot Bybit")).await.join("\n---\n");
-    assert!(reply.contains("New wallet linked") && reply.contains("1 deposit address became a tripwire"), "{reply}");
+    assert!(reply.contains("New wallet linked") && reply.contains("1 deposit address is now watched"), "{reply}");
     let named = h.store.deposit(&deposit).await.unwrap().unwrap();
     assert_eq!((named.status, named.exchange.as_str()), (DepositStatus::Qualified, "bybit"));
     let wallet = h.store.wallet(&sibling).await.unwrap().unwrap();
@@ -750,7 +838,8 @@ async fn the_exchange_is_picked_with_a_button_and_the_deposit_becomes_the_tripwi
     // The question is answered in place, so it cannot be pressed twice.
     let edited = h.tg.edits().last().map(|(_, id, text)| (*id, text.clone())).unwrap();
     assert_eq!(edited.0, 500);
-    assert!(edited.1.contains("bybit") && edited.1.contains("1 deposit address became a tripwire"), "{}", edited.1);
+    assert!(edited.1.contains("✅ <b>Bybit</b>") && edited.1.contains("1 deposit address is now watched"), "{}", edited.1);
+    assert!(h.tg.of("editMessageText").pop().unwrap()["reply_markup"].to_string().contains(&format!("dp:{deposit}:v")), "and it opens the deposit address");
 }
 
 #[tokio::test]
@@ -834,8 +923,17 @@ async fn a_scan_proposes_the_wallets_the_target_funded_first_once_they_move() {
     // The untouched one is a wallet or an unswept deposit address: watched, not proposed.
     assert_eq!(h.store.wallet(&fresh).await.unwrap(), None);
     let card = h.inbox(ADMIN);
-    for part in ["Wallets it funded first", &regnerus::util::short(&mover), "Funded first, untouched", &regnerus::util::short(&fresh), "watching"] {
+    for part in
+        [&format!("🆕 It funded <a href=\"https://solscan.io/account/{mover}\">{}</a> first · 0.5 SOL", regnerus::util::short(&mover)), &regnerus::util::short(&fresh), "not used yet, watching"]
+    {
         assert!(card.contains(part), "missing {part:?} in:\n{card}");
+    }
+    // Both wait on the trader's to-check list: the possible wallet, and the one not used yet.
+    h.press(ADMIN, "tc:1", 60).await;
+    let list = h.tg.edits().pop().unwrap().2;
+    for part in ["To check · E#1 me", &format!("{}</a> · <b>45</b> · first funds came from it", regnerus::util::short(&mover)), "⏳ Funded by it, not used yet</b> (1)", &regnerus::util::short(&fresh)]
+    {
+        assert!(list.contains(part), "missing {part:?} in:\n{list}");
     }
     // When it finally moves money on, it is proposed.
     h.rpc.transfer(&fresh, &addr(90), SOL / 8, "sigFreshSpends", T0 + 1_000);

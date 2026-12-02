@@ -601,7 +601,8 @@ impl App {
         if bought {
             self.store.set_entity_flags(entity_id, Some(false), Some(true)).await?;
             log::warn!("{} flagged as bait: {} sold {} after its buy", entity.tag(), wallet.address, trade.mint);
-            self.notify_followers(entity_id, &cards::bait_card(&entity, &wallet.address, &trade.mint)).await;
+            let card = cards::bait_card(&entity, &wallet.address, &trade.mint);
+            self.alert_followers(entity_id, "🚩 flagged as bait", |_| card.clone()).await;
         }
         Ok(())
     }

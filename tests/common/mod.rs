@@ -424,6 +424,21 @@ impl FakeRpc {
     }
 }
 
+/// Makes an address look like an exchange's hot wallet to the service gate:
+/// a full page of signatures inside two days, paying `recipients` wallets.
+pub fn busy_service(h: &Harness, address: &str, recipients: u8) {
+    {
+        let mut sigs = h.rpc.sigs.lock();
+        let list = sigs.entry(address.to_string()).or_default();
+        for i in 0..1_000i64 {
+            list.insert(0, regnerus::chain::solana::rpc::SignatureInfo { signature: format!("sigBusy{address}{i}"), slot: 0, failed: false, block_time: Some(T0 - 5_000 + i) });
+        }
+    }
+    for i in 0..recipients {
+        h.rpc.transfer(address, &addr(150 + i), SOL, &format!("sigPay{address}{i}"), T0 - 3_000 + i as i64);
+    }
+}
+
 impl Harness {
     pub fn label(&self, address: &str, class: LabelClass, name: &str) {
         self.app.labels.set(Label { address: address.to_string(), class, name: name.to_string(), source: "test".to_string() });

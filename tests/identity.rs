@@ -174,21 +174,23 @@ async fn a_wallet_climbs_from_seen_to_candidate_to_linked_and_followers_are_told
     // The same co-buy again adds nothing.
     assert_eq!(app.add_evidence(WALLET_2, 1, kind::COBUY_SLOTS, None, vec![], json!({}), Unique::Key(MEME_MINT.into())).await.unwrap(), None);
 
-    // Direct funding: 57, a candidate. Both followers get the notice with its arithmetic.
+    // Direct funding: 57, a candidate. Both followers get the notice with its reasons.
     app.add_evidence(WALLET_2, 1, kind::DIRECT_FUNDING, None, vec!["sigFund".into()], json!({}), Unique::Key("sigFund".into())).await.unwrap().unwrap();
     settle().await;
     let wallet = h.store.wallet(WALLET_2).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.score, wallet.entity_id, wallet.linked_by), (WalletState::Candidate, 57, Some(1), None));
     for chat in [ADMIN, FRIEND] {
         let notice = h.tg.last_to(chat);
-        for part in
-            ["Possible new wallet", "E#1 whale", "score <b>57</b>", "first funds came from a linked wallet <b>+45</b>", "within 3 slots <b>+12</b>", "cobuy +12 (cap 36)", "funding +45", WALLET_2]
-        {
+        for part in ["Possible new wallet", "E#1 whale", "score <b>57</b> of 70", "first funds came from a linked wallet <b>+45</b>", "within 3 slots <b>+12</b>", WALLET_2] {
             assert!(notice.contains(part), "missing {part:?} in:\n{notice}");
         }
+        assert!(!notice.contains("cap 36"), "no family arithmetic in an alert:\n{notice}");
     }
+    // Only an admin decides for everyone, so only an admin gets those buttons.
     let buttons: Vec<String> = h.tg.last_buttons(FRIEND).into_iter().map(|(text, _)| text).collect();
-    assert_eq!(buttons, vec!["Confirm", "Not them", "Review", "Watch only"]);
+    assert_eq!(buttons, vec!["👛 Details", "👤 E#1"]);
+    let buttons: Vec<String> = h.tg.last_buttons(ADMIN).into_iter().map(|(text, _)| text).collect();
+    assert_eq!(buttons, vec!["✅ It's them", "❌ Not them", "👛 Details", "👤 E#1"]);
     assert!(h.store.watched_wallets().await.unwrap().iter().any(|w| w.address == WALLET_2), "a candidate is watched live");
     // The score it was first proposed at is kept for calibration.
     let snapshot = h.store.doc("snapshot", WALLET_2).await.unwrap().unwrap();
@@ -207,10 +209,8 @@ async fn a_wallet_climbs_from_seen_to_candidate_to_linked_and_followers_are_told
     assert_eq!((change.after.state, change.after.linked_by, change.after.score), (WalletState::Linked, Some(LinkedBy::Score), 81));
     let notice = h.tg.last_to(FRIEND);
     assert!(notice.contains("New wallet linked") && notice.contains("by score (81)"), "{notice}");
-    assert_eq!(
-        h.tg.last_buttons(FRIEND).iter().map(|(t, d)| (t.as_str(), d.as_str())).collect::<Vec<_>>(),
-        vec![("Why", format!("y:{WALLET_2}").as_str()), ("Unlink", format!("n:{WALLET_2}").as_str()), ("E#1", "e:1")]
-    );
+    assert_eq!(h.tg.last_buttons(FRIEND), vec![("👛 Details".to_string(), format!("wc:{WALLET_2}")), ("👤 E#1".to_string(), "ev:1".to_string())]);
+    assert!(h.tg.last_buttons(ADMIN).contains(&("❌ Unlink".to_string(), format!("n:{WALLET_2}"))));
 
     // Now its trades are the entity's, and they send cards.
     h.tg.clear();
@@ -248,10 +248,14 @@ async fn the_buttons_under_a_notice_settle_it_and_only_an_admin_may_press_them()
     assert_eq!((wallet.state, wallet.linked_by), (WalletState::Linked, Some(LinkedBy::Admin)));
     assert!(h.tg.last_to(FRIEND).contains("by an admin"));
 
-    // "Why" opens the case file as a new message.
+    // An admin's decision redraws the alert as the wallet's card, so it cannot be pressed twice.
+    let card = h.tg.edits().last().map(|(_, id, text)| (*id, text.clone())).unwrap();
+    assert!(card.0 == 7 && card.1.contains("Confirmed") && card.1.contains("linked by an admin"), "{card:?}");
+
+    // An old alert's "Why" still opens the wallet as a new message.
     h.tg.clear();
     h.press(FRIEND, &format!("y:{OTHER}"), 7).await;
-    assert!(h.tg.last_to(FRIEND).contains("Evidence"), "{}", h.tg.last_to(FRIEND));
+    assert!(h.tg.last_to(FRIEND).contains("an admin said so"), "{}", h.tg.last_to(FRIEND));
 }
 
 #[tokio::test]
@@ -294,7 +298,7 @@ async fn a_wallet_belongs_to_one_entity_and_a_second_claim_asks_for_a_merge() {
     assert!(h.store.evidence_of_entity(2).await.unwrap().is_empty());
     assert_eq!(h.store.follows_of_entity(1).await.unwrap().iter().find(|f| f.account == FRIEND).unwrap().mode, FollowMode::Cards, "an existing follow is kept as it was");
     assert!(h.say(FRIEND, "/merge 1 2").await[0].contains("for admins"));
-    assert!(h.say(ADMIN, "/merge 1 1").await[0].contains("two different entities"));
+    assert!(h.say(ADMIN, "/merge 1 1").await[0].contains("two different traders"));
 
     // And a split: the wallet becomes the root of a new entity.
     let reply = h.say(ADMIN, &format!("/split {OTHER}")).await;
@@ -307,10 +311,11 @@ async fn a_wallet_belongs_to_one_entity_and_a_second_claim_asks_for_a_merge() {
 #[tokio::test]
 async fn candidates_are_listed_and_a_quiet_entity_is_reported_lost_once() {
     let h = tracked().await;
-    assert!(h.say(ADMIN, "/candidates").await[0].contains("No candidates"));
+    assert!(h.say(ADMIN, "/candidates").await[0].contains("Nothing to check"));
     h.app.add_evidence(OTHER, 1, kind::DIRECT_FUNDING, None, vec![], json!({}), Unique::Key("f".into())).await.unwrap();
     let list = h.say(ADMIN, "/candidates").await;
-    assert!(list[0].contains("<b>Candidates (1)</b>") && list[0].contains("· 45 · E#1 whale"), "{}", list[0]);
+    assert!(list[0].contains("<b>To check (1)</b>") && list[0].contains("· <b>45</b> · E#1 whale · first funds came from it"), "{}", list[0]);
+    assert!(h.tg.last_buttons(ADMIN).contains(&(format!("1 · {} · 45", regnerus::util::short(OTHER)), format!("wc:{OTHER}:c"))));
 
     // Five quiet days, but a candidate is in sight: not lost.
     h.advance(6 * 86_400);
@@ -319,8 +324,8 @@ async fn candidates_are_listed_and_a_quiet_entity_is_reported_lost_once() {
     h.tg.clear();
     assert_eq!(h.app.lost_check().await.unwrap(), 1);
     let notice = h.tg.last_to(FRIEND);
-    assert!(notice.contains("quiet for 6 days"), "{notice}");
-    assert_eq!(h.tg.last_buttons(FRIEND), vec![("Retire".to_string(), "x:1".to_string()), ("Keep watching".to_string(), "k:1".to_string())]);
+    assert!(notice.contains("No trades for 6 days"), "{notice}");
+    assert_eq!(&h.tg.last_buttons(FRIEND)[..2], &[("Retire".to_string(), "x:1".to_string()), ("Keep watching".to_string(), "k:1".to_string())]);
     assert_eq!(h.app.lost_check().await.unwrap(), 0, "asked once, not every pass");
     h.press(ADMIN, "x:1", 1).await;
     assert_eq!(h.store.entity(1).await.unwrap().unwrap().status, EntityStatus::Retired);

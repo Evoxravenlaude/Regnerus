@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
+use super::payers::{payers_of, sweep_address};
 use super::{JobEnd, JobResult, Sweep, UNNAMED};
 use crate::app::App;
 use crate::chain::solana::tx::{ParsedTx, USDC_MINT, USDT_MINT, WSOL_MINT, extract_transfers};
@@ -91,9 +92,12 @@ impl App {
             if transfer.direction != Direction::In || super::is_dust(transfer.mint.as_deref(), transfer.amount_raw) {
                 continue;
             }
+            self.record_payment(&deposit.address, &deposit.exchange, &transfer.counterparty, transfer.mint.as_deref(), transfer.amount_raw, tx.block_time).await;
             let known = self.store.wallet(&transfer.counterparty).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(deposit.entity_id));
             if !known {
                 self.deposit_proof(&transfer.counterparty, deposit, signature).await?;
+                // How new the wallet is, for the deposit screen: looked up off the stream.
+                self.enqueue("born", &transfer.counterparty, Some(deposit.entity_id), json!({}), 0).await;
                 proofs += 1;
             }
         }
@@ -136,6 +140,16 @@ impl App {
 
         if let Some(sweep) = self.sweep_target(&sample).await {
             let personal = senders.len() <= self.settings.deposit_max_senders;
+            // Who pays in, and how much, for the deposit screen; and how new they are.
+            let (exchange_name, sweeps_to) = match &sweep {
+                Sweep::Named(exchange) => (exchange.clone(), sweep_address(&sample)),
+                Sweep::Unnamed(service) => (UNNAMED.to_string(), Some(service.clone())),
+            };
+            self.record_payers(dest, &exchange_name, sweeps_to.as_deref(), payers_of(&sample)).await;
+            if personal {
+                let payers: Vec<String> = senders.iter().cloned().collect();
+                self.fill_born(&payers, self.settings.deposit_max_senders).await;
+            }
             let exchange = match &sweep {
                 Sweep::Named(exchange) => exchange.clone(),
                 Sweep::Unnamed(service) => {

@@ -85,7 +85,7 @@ async fn a_blocked_follower_does_not_stop_the_others() {
 #[tokio::test(start_paused = true)]
 async fn a_second_wallet_buying_inside_the_window_edits_the_same_card() {
     let h = tracked().await;
-    assert!(h.say(ADMIN, &format!("/link {WALLET_2} 1")).await[0].contains("Wallets (2)"));
+    assert!(h.say(ADMIN, &format!("/link {WALLET_2} 1")).await[0].contains("🔗 2 wallets"));
     h.tg.clear();
 
     let first = h.rpc.put(&fixture("pump_buy"));

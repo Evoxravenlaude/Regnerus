@@ -42,6 +42,8 @@ impl App {
             return Some(service);
         }
         let rows = self.rpc.get_signatures(address, None, SERVICE_PAGE, Lane::Forensics).await.ok()?;
+        // The same listing says how old the wallet is: kept for the screens.
+        self.note_born(address, &rows, SERVICE_PAGE).await;
         let times: Vec<i64> = rows.iter().filter_map(|r| r.block_time).collect();
         let busy = rows.len() >= SERVICE_PAGE && times.iter().max().zip(times.iter().min()).is_some_and(|(newest, oldest)| newest - oldest <= SERVICE_SPAN_S);
         let service = if busy {

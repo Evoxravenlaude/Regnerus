@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use super::{JobEnd, JobResult, Sample, Sweep, UNNAMED};
+use super::payers::{Payer, payers_of, sweep_address};
+use super::{JobEnd, JobError, JobResult, Sample, Sweep, UNNAMED};
 use crate::app::App;
-use crate::bot::cards;
 use crate::chain::solana::tx::{USDC_MINT, USDT_MINT};
 use crate::config::Settings;
 use crate::identity::Unique;
@@ -37,6 +37,8 @@ const FLOOR_LAMPORTS: u64 = 10_000_000;
 const FLOOR_USD_RAW: u64 = 1_000_000;
 /// More counterparties than this in one sample of 30 transactions is a service.
 const HUB_COUNTERPARTIES: usize = 20;
+/// Payers whose age one walk looks up at most: a listing each.
+const BORN_PER_WALK: usize = 20;
 
 /// SOL and dollars (USDC and USDT, both 6 decimals) moved, kept apart.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -100,6 +102,10 @@ pub fn shares(sample: &Sample) -> Vec<Share> {
     out
 }
 
+/// `docs` kind marking a scan queued when a wallet was tracked, keyed by
+/// the wallet: its card says "scanning" until the scan is done.
+pub const SCAN_QUEUED: &str = "scanq";
+
 /// How far and how wide one walk may go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WalkSpec {
@@ -134,6 +140,10 @@ pub struct FoundDeposit {
     pub personal: bool,
     /// The service it sweeps to, when that service has no name yet.
     pub unnamed: Option<String>,
+    /// Who paid in, and how much: what the deposit screen lists.
+    pub payers: Vec<Payer>,
+    /// Where it empties: the exchange's hot wallet, or the unnamed service.
+    pub sweeps_to: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -169,6 +179,35 @@ fn first_funding(sample: &Sample) -> Option<&super::Flow> {
     (sample.complete && sample.oldest.as_deref() == Some(first.signature.as_str())).then_some(first)
 }
 
+/// Alerts held for one (user, trader) while a job runs. Whatever happens to
+/// the job, they stop being held when this is dropped.
+struct Held<'a> {
+    app: &'a App,
+    key: Option<(i64, EntityId)>,
+}
+
+impl<'a> Held<'a> {
+    fn new(app: &'a App, key: Option<(i64, EntityId)>) -> Self {
+        if let Some(key) = key {
+            app.quiet.lock().insert(key, Vec::new());
+        }
+        Held { app, key }
+    }
+
+    /// What was held: a line and the card, for each.
+    fn take(&mut self) -> crate::app::Held {
+        self.key.take().and_then(|key| self.app.quiet.lock().remove(&key)).unwrap_or_default()
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.app.quiet.lock().remove(&key);
+        }
+    }
+}
+
 impl App {
     pub async fn walk(self: &Arc<Self>, target: &str, spec: WalkSpec) -> Result<WalkReport, super::JobError> {
         let since = self.now() - spec.days * 86_400;
@@ -199,7 +238,8 @@ impl App {
                     Sweep::Named(exchange) => (exchange, None),
                     Sweep::Unnamed(service) => (UNNAMED.to_string(), Some(service)),
                 };
-                report.deposits.push(FoundDeposit { address, exchange, hops, senders, personal, unnamed });
+                let sweeps_to = unnamed.clone().or_else(|| sweep_address(&sample));
+                report.deposits.push(FoundDeposit { address, exchange, hops, senders, personal, unnamed, payers: payers_of(&sample), sweeps_to });
                 continue;
             }
             // One hop out: an address whose very first funds came from the target.
@@ -255,6 +295,74 @@ impl App {
         Ok(report)
     }
 
+    /// Saves what a walk from one of `entity`'s wallets found: its deposit
+    /// addresses (tripwires, leads, or shared), the addresses it funded that
+    /// have not moved yet, and the wallets it funded first. Returns how many
+    /// deposit addresses were saved and how many wallets were proposed.
+    async fn tag_walk(self: &Arc<Self>, report: &WalkReport, target: &str, entity: EntityId) -> Result<(usize, usize), JobError> {
+        let (mut tagged, mut proposed) = (0, 0);
+        for found in &report.deposits {
+            if self.store.deposit(&found.address).await?.is_some() {
+                continue;
+            }
+            // One hop out, the target paid in itself: the full deposit
+            // test applies and the address becomes a tripwire. Further
+            // out, the address is someone's on the trail, not provably
+            // the target's, so its senders are leads and not proof.
+            // An unnamed service could be anything that collects from many
+            // addresses, so its deposit addresses wait for a name.
+            let direct = found.hops == 1 && found.senders.iter().any(|s| s == target);
+            let status = match (direct, found.personal, found.unnamed.is_some()) {
+                (_, false, _) => DepositStatus::Rejected,
+                (true, true, false) => DepositStatus::Qualified,
+                _ => DepositStatus::Pending,
+            };
+            let deposit = DepositAddr { address: found.address.clone(), entity_id: entity, exchange: found.exchange.clone(), status, senders: found.senders.len() as i32, first_seen: self.now() };
+            self.store.put_deposit(&deposit).await?;
+            tagged += 1;
+            if let Some(service) = found.unnamed.as_deref().filter(|_| found.personal) {
+                self.hold_unnamed(&deposit, service, direct, &found.senders, target).await?;
+                continue;
+            }
+            for sender in found.senders.iter().filter(|s| s.as_str() != target) {
+                match status {
+                    DepositStatus::Qualified => self.deposit_proof(sender, &deposit, "").await?,
+                    DepositStatus::Pending => {
+                        self.add_evidence(
+                            sender,
+                            entity,
+                            kind::SHARED_SINK,
+                            None,
+                            Vec::new(),
+                            json!({ "sink": found.address, "exchange": found.exchange, "via": "walk" }),
+                            Unique::Key(found.address.clone()),
+                        )
+                        .await?;
+                    }
+                    DepositStatus::Rejected => {}
+                }
+            }
+        }
+        for (address, signature, amount, seen) in &report.untouched {
+            let (mint, raw) = if amount.usd_raw > 0 { (Some(USDC_MINT), amount.usd_raw) } else { (None, amount.lamports) };
+            let payload = json!({ "from": target, "linked": true, "mint": mint, "amount": raw, "signature": signature, "at": self.now() });
+            self.watch_dormant(address, entity, payload, *seen).await;
+        }
+        for (wallet, signature, amount) in &report.successors {
+            if self.store.wallet(wallet).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(entity)) {
+                continue;
+            }
+            let details = json!({ "funder": target, "lamports": amount.lamports, "usd_raw": amount.usd_raw, "via": "walk" });
+            if self.add_evidence(wallet, entity, kind::DIRECT_FUNDING, None, vec![signature.clone()], details, Unique::Key(signature.clone())).await?.is_some() {
+                proposed += 1;
+            }
+        }
+        if tagged > 0 {
+            self.refresh.notify_one();
+        }
+        Ok((tagged, proposed))
+    }
+
     /// Runs a walk for whoever asked, tags what it found and reports back.
     pub(crate) async fn job_walk(self: &Arc<Self>, job: &Job) -> JobResult {
         let target = job.subject.as_str();
@@ -265,74 +373,61 @@ impl App {
         let mut report = self.walk(target, spec).await?;
         report.scan = scan;
 
+        // Who paid into each deposit address it reached, and how much: kept
+        // whether or not the target is tracked, for the deposit screens.
+        for found in &report.deposits {
+            self.record_payers(&found.address, &found.exchange, found.sweeps_to.as_deref(), found.payers.clone()).await;
+        }
+        // How old the payers of the personal ones are, so they can be ranked
+        // newest first. One listing each, and most are known already.
+        let payers: Vec<String> = report.deposits.iter().filter(|d| d.personal).flat_map(|d| d.senders.iter().cloned()).collect();
+        self.fill_born(&payers, BORN_PER_WALK).await;
+
         // Tag what was found, when the target belongs to an entity.
         let entity = self.store.wallet(target).await?.filter(|w| w.state == WalletState::Linked).and_then(|w| w.entity_id);
-        let (mut tagged, mut proposed) = (0, 0);
-        if let Some(entity) = entity {
-            for found in &report.deposits {
-                if self.store.deposit(&found.address).await?.is_some() {
-                    continue;
-                }
-                // One hop out, the target paid in itself: the full deposit
-                // test applies and the address becomes a tripwire. Further
-                // out, the address is someone's on the trail, not provably
-                // the target's, so its senders are leads and not proof.
-                // An unnamed service could be anything that collects from many
-                // addresses, so its deposit addresses wait for a name.
-                let direct = found.hops == 1 && found.senders.iter().any(|s| s == target);
-                let status = match (direct, found.personal, found.unnamed.is_some()) {
-                    (_, false, _) => DepositStatus::Rejected,
-                    (true, true, false) => DepositStatus::Qualified,
-                    _ => DepositStatus::Pending,
-                };
-                let deposit = DepositAddr { address: found.address.clone(), entity_id: entity, exchange: found.exchange.clone(), status, senders: found.senders.len() as i32, first_seen: self.now() };
-                self.store.put_deposit(&deposit).await?;
-                tagged += 1;
-                if let Some(service) = found.unnamed.as_deref().filter(|_| found.personal) {
-                    self.hold_unnamed(&deposit, service, direct, &found.senders, target).await?;
-                    continue;
-                }
-                for sender in found.senders.iter().filter(|s| s.as_str() != target) {
-                    match status {
-                        DepositStatus::Qualified => self.deposit_proof(sender, &deposit, "").await?,
-                        DepositStatus::Pending => {
-                            self.add_evidence(
-                                sender,
-                                entity,
-                                kind::SHARED_SINK,
-                                None,
-                                Vec::new(),
-                                json!({ "sink": found.address, "exchange": found.exchange, "via": "walk" }),
-                                Unique::Key(found.address.clone()),
-                            )
-                            .await?;
-                        }
-                        DepositStatus::Rejected => {}
+        let chat = job.payload.get("chat").and_then(Value::as_i64);
+        let anchor = job.payload.get("anchor").and_then(Value::as_str);
+        // A pasted wallet's scan: what it turns up about the trader is held for
+        // the user who pasted it, and listed on the card their paste got.
+        let mut held = Held::new(self, chat.zip(entity).filter(|_| anchor.is_some()));
+        let tagging = match entity {
+            Some(entity) => self.tag_walk(&report, target, entity).await,
+            None => Ok((0, 0)),
+        };
+        let saved: Result<(), JobError> = async {
+            self.store.put_doc("walk", target, &json!({ "at": self.now(), "visited": report.visited, "credits": report.credits, "deposits": report.deposits.iter().map(|d| json!({ "address": d.address, "exchange": d.exchange, "hops": d.hops, "senders": d.senders.len() })).collect::<Vec<_>>() }), self.now()).await?;
+            if scan {
+                self.store.delete_doc(SCAN_QUEUED, target).await?;
+            }
+            Ok(())
+        }
+        .await;
+        let held = held.take();
+        let (tagged, proposed) = match (tagging, saved) {
+            (Ok(counts), Ok(())) => counts,
+            (Err(error), _) | (_, Err(error)) => {
+                // Nothing held is lost: it goes out as it would have.
+                if let Some(chat) = chat {
+                    for (_, card) in &held {
+                        self.notifier.alert(chat, card).await;
                     }
                 }
+                return Err(error);
             }
-            for (address, signature, amount, seen) in &report.untouched {
-                let (mint, raw) = if amount.usd_raw > 0 { (Some(USDC_MINT), amount.usd_raw) } else { (None, amount.lamports) };
-                let payload = json!({ "from": target, "linked": true, "mint": mint, "amount": raw, "signature": signature, "at": self.now() });
-                self.watch_dormant(address, entity, payload, *seen).await;
-            }
-            for (wallet, signature, amount) in &report.successors {
-                if self.store.wallet(wallet).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(entity)) {
-                    continue;
+        };
+        match (chat, anchor) {
+            // A scan started by pasting a wallet: the card the paste got
+            // shows the result, in place, instead of a second message.
+            (Some(chat), Some(anchor)) if self.refresh_anchor(chat, anchor, entity, &held).await => {}
+            (Some(chat), _) => {
+                let card = crate::bot::case::trail_card(&report, entity, tagged, proposed);
+                self.notifier.alert(chat, &card).await;
+                for (_, card) in &held {
+                    self.notifier.alert(chat, card).await;
                 }
-                let details = json!({ "funder": target, "lamports": amount.lamports, "usd_raw": amount.usd_raw, "via": "walk" });
-                if self.add_evidence(wallet, entity, kind::DIRECT_FUNDING, None, vec![signature.clone()], details, Unique::Key(signature.clone())).await?.is_some() {
-                    proposed += 1;
-                }
             }
-            if tagged > 0 {
-                self.refresh.notify_one();
-            }
+            _ => {}
         }
-        if let Some(chat) = job.payload.get("chat").and_then(Value::as_i64) {
-            self.notifier.notify(chat, &cards::walk_card(&report, entity, tagged, proposed)).await;
-        }
-        self.store.put_doc("walk", target, &json!({ "at": self.now(), "visited": report.visited, "credits": report.credits, "deposits": report.deposits.iter().map(|d| json!({ "address": d.address, "exchange": d.exchange, "hops": d.hops, "senders": d.senders.len() })).collect::<Vec<_>>() }), self.now()).await?;
         Ok(JobEnd::Done)
     }
 }

@@ -94,7 +94,7 @@ async fn the_model_runs_the_tools_it_asks_for_and_answers() {
     assert!(first[0]["role"] == "system" && first[0]["content"].as_str().unwrap().contains("The deposit address is the anchor"));
     assert!(first[0]["content"].as_str().unwrap().contains("The user is an admin"));
     assert_eq!(first.last().unwrap()["content"], "who owns this wallet?");
-    assert_eq!(tools, 9);
+    assert_eq!(tools, 10, "behaviour joined the nine");
     // The second call carries the tool's result, matched to its call.
     let tool = brain.request(1).into_iter().find(|m| m["role"] == "tool").unwrap();
     assert_eq!(tool["tool_call_id"], "c-wallet");
@@ -231,4 +231,68 @@ async fn free_text_starts_a_question_and_the_answer_arrives_in_the_chat() {
     assert!(h.inbox(ADMIN).contains("🧠 E#1 is &lt;whale&gt; &amp; friends"), "{}", h.inbox(ADMIN));
     // A bare address still tracks; a command still runs.
     assert!(h.say(ADMIN, &addr(61)).await.join("\n").contains("Tracking started"));
+}
+
+#[tokio::test]
+async fn the_deposit_test_lists_every_payer_with_what_it_paid_and_behaviour_names_the_apps() {
+    let h = tracked().await;
+    let (deposit, hot) = (addr(60), addr(50));
+    h.label(&hot, LabelClass::CexHot, "Bybit");
+    h.rpc.transfer(WALLET, &deposit, 2 * SOL, "sigA", T0 - 900);
+    h.rpc.usdc(&addr(61), &deposit, 30_000_000, "sigB", T0 - 800);
+    h.rpc.transfer(&deposit, &hot, 2 * SOL, "sigSweep", T0 - 700);
+    let trader = "ABEqghMyf1D5Hjyh8pjZAJEkjtJLiXUbbSBfm8KBeY8o";
+    let sig = h.rpc.put(&fixture("fomo_buy"));
+    h.rpc.push_sig(trader, &sig, false);
+    let brain = FakeChat::saying(vec![call("deposit_test", json!({ "address": deposit })), call("behaviour", json!({ "address": trader })), say("done")]);
+    h.app.set_brain(brain.clone());
+    assert_eq!(h.app.ask_brain(&account(&h, ADMIN).await, "who pays into it, and how do they trade?").await, "done");
+
+    // Every payer, with what it paid: the brain can rank them without reading more.
+    let test = &brain.tool_results(1)[0];
+    assert_eq!((test["is_personal_deposit_address"].clone(), test["sweeps_to"]["exchange"].clone(), test["payer_count"].clone()), (json!(true), json!("Bybit"), json!(2)));
+    let payers: Vec<(String, f64, f64)> =
+        test["payers"].as_array().unwrap().iter().map(|p| (p["address"].as_str().unwrap().to_string(), p["sol"].as_f64().unwrap(), p["usd"].as_f64().unwrap())).collect();
+    assert!(payers.contains(&(WALLET.to_string(), 2.0, 0.0)) && payers.contains(&(addr(61), 0.0, 30.0)), "{payers:?}");
+    // And it is kept for the deposit screen.
+    assert_eq!(h.app.payer_book(&deposit).await.unwrap().payers.len(), 2);
+
+    let behaviour = &brain.tool_results(2)[1];
+    assert_eq!((behaviour["buys"].clone(), behaviour["venues_and_apps"][0]["name"].clone(), behaviour["venues_and_apps"][1]["name"].clone()), (json!(1), json!("FOMO"), json!("PumpSwap")));
+}
+
+#[tokio::test]
+async fn asking_from_a_traders_page_names_the_trader_and_gives_the_page_back() {
+    let h = tracked().await;
+    let brain = FakeChat::saying(vec![say(&format!("It cashes out at Bybit.\nWallets:\n- {WALLET} · 2 SOL · linked E#1"))]);
+    h.app.set_brain(brain.clone());
+    h.say(ADMIN, "/entity 1").await;
+    assert!(h.tg.last_buttons(ADMIN).contains(&("🧠 Ask".to_string(), "p:ask:1".to_string())));
+    h.press(ADMIN, "p:ask:1", 4).await;
+    let asked = h.tg.of("editMessageText").pop().unwrap();
+    assert!(asked["text"].as_str().unwrap().contains("Ask about this trader"));
+    assert_eq!(asked["reply_markup"]["inline_keyboard"][0][0]["callback_data"], "ev:1", "Cancel gives the page back");
+
+    h.say(ADMIN, "who pays its deposit address?").await;
+    settle().await;
+    let page = h.tg.edits().pop().unwrap();
+    assert!(page.1 == 4 && page.2.contains("🧠 Asked: <i>who pays its deposit address?</i>") && page.2.contains("<b>E#1 whale</b>"), "{page:?}");
+    assert_eq!(brain.request(0).last().unwrap()["content"], "About E#1: who pays its deposit address?");
+    // The answer: a list, its address a link and a button.
+    let answer = h.tg.last_to(ADMIN);
+    assert!(answer.starts_with("🧠 It cashes out at Bybit.") && answer.contains("<b>Wallets:</b>") && answer.contains("• <a href="), "{answer}");
+    assert!(h.tg.last_buttons(ADMIN).contains(&("👛 FwyS…Mcb4".to_string(), format!("y:{WALLET}"))));
+}
+
+#[tokio::test]
+async fn cancelling_a_question_about_a_trader_drops_it() {
+    let h = tracked().await;
+    let brain = FakeChat::saying(vec![say("ok")]);
+    h.app.set_brain(brain.clone());
+    h.press(ADMIN, "p:ask:1", 4).await;
+    // Cancel gives the trader's page back, and the question goes with it.
+    h.press(ADMIN, "ev:1", 4).await;
+    h.say(ADMIN, "who else trades like this?").await;
+    settle().await;
+    assert_eq!(brain.request(0).last().unwrap()["content"], "who else trades like this?", "an ordinary question, not one about E#1");
 }

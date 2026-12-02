@@ -10,8 +10,8 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::app::App;
-use crate::bot::cards;
 use crate::bot::telegram::Card;
+use crate::bot::{cards, case};
 use crate::model::*;
 use crate::store::StoreResult;
 use score::{GREY_FROM, LINK_AT, Verdict, Weights, family_of, judge, kind};
@@ -69,6 +69,34 @@ impl App {
         let Ok(followers) = self.followers(entity).await else { return };
         for (account, _) in followers {
             self.notifier.notify(account.id, card).await;
+        }
+    }
+
+    /// Sends each follower an alert of its own, never merged with other
+    /// news, drawn for that follower: only an admin gets the buttons that
+    /// decide for everyone. `summary` is the alert in one line, for a case
+    /// card that lists it instead (`hold_for_case`).
+    pub async fn alert_followers(&self, entity: EntityId, summary: &str, card: impl Fn(&Account) -> Card) {
+        let Ok(followers) = self.followers(entity).await else { return };
+        for (account, _) in followers {
+            let card = card(&account);
+            if !self.hold_for_case(account.id, entity, summary, &card) {
+                self.notifier.alert(account.id, &card).await;
+            }
+        }
+    }
+
+    /// While the scan of a wallet someone just pasted runs, what it turns up
+    /// about that trader is held for them, not sent: the card their paste got
+    /// lists it when the scan lands, so one wallet stays one message. True
+    /// when the alert was held.
+    pub fn hold_for_case(&self, account: AccountId, entity: EntityId, summary: &str, card: &Card) -> bool {
+        match self.quiet.lock().get_mut(&(account, entity)) {
+            Some(held) => {
+                held.push((summary.to_string(), card.clone()));
+                true
+            }
+            None => false,
         }
     }
 
@@ -184,12 +212,19 @@ impl App {
             if self.store.doc("snapshot", address).await?.is_none() {
                 self.store.put_doc("snapshot", address, &json!({ "entity": entity_id, "score": change.verdict.score, "kinds": kinds, "at": self.now() }), self.now()).await?;
             }
-            self.notify_followers(entity_id, &cards::candidate_card(&entity, &change.after, &live, &change.verdict)).await;
+            let summary = format!("🟡 {} could be its wallet ({})", cards::addr_link(address), change.verdict.score);
+            self.alert_followers(entity_id, &summary, |account| case::possible_wallet_alert(&entity, &change.after, &live, &change.verdict, account.is_admin)).await;
             self.start_watching(address);
             self.enqueue("trace_back", address, Some(entity_id), json!({ "hops": 2 }), 0).await;
             log::info!("{address} is a candidate for {} at {}", entity.tag(), change.verdict.score);
         } else if change.became(WalletState::Linked) {
-            self.notify_followers(entity_id, &cards::linked_card(&entity, &change.after, &live, &change.verdict)).await;
+            let how = match change.after.linked_by {
+                Some(LinkedBy::Proof) => "it paid into its deposit address".to_string(),
+                Some(LinkedBy::Admin) => "by an admin".to_string(),
+                _ => format!("by score ({})", change.verdict.score),
+            };
+            let summary = format!("🔗 {} linked: {how}", cards::addr_link(address));
+            self.alert_followers(entity_id, &summary, |account| case::linked_alert(&entity, &change.after, &live, &change.verdict, account.is_admin)).await;
             self.start_watching(address);
             log::info!("{address} linked to {} by {:?}", entity.tag(), change.after.linked_by);
         } else if change.before.as_ref().is_some_and(|w| matches!(w.state, WalletState::Linked | WalletState::Candidate)) && !matches!(change.after.state, WalletState::Linked | WalletState::Candidate)
@@ -213,15 +248,15 @@ impl App {
         let card = Card {
             ephemeral: false,
             text: format!(
-                "🔀 <b>Possible duplicate</b>\nWallet <code>{address}</code> is linked to E#{a} and now has linking evidence for E#{b}. They may be one trader.\n<i><code>/merge {from} {into}</code> joins them.</i>"
+                "🔀 <b>Same trader twice?</b>\nA wallet of E#{a} now has linking evidence for E#{b} too.\n<code>{address}</code>\n<i>Merging moves everything of E#{from} into E#{into}: /merge {from} {into}</i>"
             ),
             keyboard: vec![
-                vec![crate::bot::telegram::Button::callback(format!("Merge E#{from} into E#{into}"), format!("g:{from}:{into}"))],
-                vec![crate::bot::telegram::Button::callback(format!("E#{a}"), format!("e:{a}")), crate::bot::telegram::Button::callback(format!("E#{b}"), format!("e:{b}"))],
+                vec![crate::bot::telegram::Button::callback(format!("🔀 Merge E#{from} into E#{into}"), format!("g:{from}:{into}"))],
+                vec![crate::bot::telegram::Button::callback(format!("👤 E#{a}"), format!("e:{a}")), crate::bot::telegram::Button::callback(format!("👤 E#{b}"), format!("e:{b}"))],
             ],
         };
         for admin in &self.settings.admin_ids {
-            self.notifier.notify(*admin, &card).await;
+            self.notifier.alert(*admin, &card).await;
         }
     }
 
@@ -315,7 +350,8 @@ impl App {
                 continue;
             }
             self.store.put_doc("lost", &key, &json!({ "at": now }), now).await?;
-            self.notify_followers(entity.id, &cards::lost_card(&entity, (now - last) / 86_400)).await;
+            let card = cards::lost_card(&entity, (now - last) / 86_400);
+            self.alert_followers(entity.id, "⚪ went quiet", |_| card.clone()).await;
             told += 1;
         }
         Ok(told)

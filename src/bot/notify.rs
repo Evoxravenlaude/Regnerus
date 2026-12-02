@@ -11,6 +11,10 @@
 //! button limits, so every merged card keeps its own buttons and nothing is
 //! cut to "and N more"; whatever does not fit is the next message.
 //!
+//! Alerts that ask for a decision (a possible wallet, an exchange to name,
+//! a trail's result) go with `alert`: paced like the rest, never merged, so
+//! each keeps its own message and its buttons are never mixed with another's.
+//!
 //! With `TELEGRAM_CHAT_INTERVAL=0` there is no queue: each card is sent as
 //! it comes, as before.
 
@@ -116,11 +120,12 @@ impl Handle {
     }
 }
 
-/// One queued card: a send, or an edit of `edit_of`.
+/// One queued card: a send, or an edit of `edit_of`. `alone` is never merged.
 #[derive(Debug)]
 struct Item {
     card: Card,
     edit_of: Option<i64>,
+    alone: bool,
     handle: Handle,
 }
 
@@ -183,7 +188,20 @@ impl Notifier {
             handle.settle(sent, false);
             return handle;
         }
-        self.enqueue(chat, card.clone(), None, handle.clone());
+        self.enqueue(chat, card.clone(), None, false, handle.clone());
+        handle
+    }
+
+    /// Queues a card that goes as a message of its own: an alert with
+    /// buttons that settle something. Paced like `notify`, never merged.
+    pub async fn alert(&self, chat: i64, card: &Card) -> Handle {
+        let handle = Handle::default();
+        if !self.queued() {
+            let sent = send(self.inner.tg.as_ref(), chat, card).await;
+            handle.settle(sent, false);
+            return handle;
+        }
+        self.enqueue(chat, card.clone(), None, true, handle.clone());
         handle
     }
 
@@ -196,12 +214,12 @@ impl Notifier {
             handle.settle(done.then_some(message_id), false);
             return handle;
         }
-        self.enqueue(chat, card.clone(), Some(message_id), handle.clone());
+        self.enqueue(chat, card.clone(), Some(message_id), true, handle.clone());
         handle
     }
 
-    fn enqueue(&self, chat_id: i64, card: Card, edit_of: Option<i64>, handle: Handle) {
-        let item = Arc::new(Mutex::new(Item { card, edit_of, handle: handle.clone() }));
+    fn enqueue(&self, chat_id: i64, card: Card, edit_of: Option<i64>, alone: bool, handle: Handle) {
+        let item = Arc::new(Mutex::new(Item { card, edit_of, alone, handle: handle.clone() }));
         handle.0.state.lock().item = Arc::downgrade(&item);
         let chat = self.inner.chats.lock().entry(chat_id).or_default().clone();
         {
@@ -243,12 +261,14 @@ impl Notifier {
     }
 }
 
-fn is_edit(item: &ItemRef) -> bool {
-    item.lock().edit_of.is_some()
+/// An edit or an alert: goes in a message of its own.
+fn goes_alone(item: &ItemRef) -> bool {
+    let item = item.lock();
+    item.edit_of.is_some() || item.alone
 }
 
 /// One chat's worker: wait for a card, keep the pace, then take as many
-/// queued sends as fit in one message; an edit goes alone.
+/// queued sends as fit in one message; an edit or an alert goes alone.
 async fn worker(inner: Arc<Inner>, chat_id: i64, chat: Arc<Chat>) {
     let mut last_sent: Option<Instant> = None;
     loop {
@@ -277,7 +297,7 @@ async fn worker(inner: Arc<Inner>, chat_id: i64, chat: Arc<Chat>) {
             }
         }
         let mut batch = vec![first];
-        if !is_edit(&batch[0]) {
+        if !goes_alone(&batch[0]) {
             let (mut text, mut buttons) = {
                 let card = &batch[0].lock().card;
                 (card.text.chars().count(), card.buttons())
@@ -285,7 +305,7 @@ async fn worker(inner: Arc<Inner>, chat_id: i64, chat: Arc<Chat>) {
             while batch.len() < inner.max_merge {
                 let mut queue = chat.queue.lock();
                 let Some(next) = queue.items.front() else { break };
-                if is_edit(next) {
+                if goes_alone(next) {
                     break;
                 }
                 let (next_text, next_buttons) = {

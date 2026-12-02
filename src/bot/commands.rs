@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use crate::app::App;
 use crate::app::Prompt;
-use crate::bot::cards::{self, TransferRow, WalletView};
+use crate::bot::cards;
+use crate::bot::investigate::{Tracked, wallet_list};
 use crate::bot::png;
 use crate::bot::telegram::{Card, answer_callback, delete, edit, edit_caption, edit_photo, send, send_photo};
 use crate::bot::wallets::looks_like_secret;
@@ -21,7 +22,6 @@ use crate::store::StoreResult;
 use crate::util::{esc, is_solana_address, short};
 
 const PRIVATE_NOTICE: &str = "🔒 This bot is private. Ask for an invite code, then send <code>/start CODE</code>.";
-const RECENT_TRADES: i64 = 8;
 
 /// The entity id in `12` or `E#12`.
 fn entity_id_of(text: &str) -> Option<EntityId> {
@@ -146,7 +146,9 @@ impl App {
         let card = self.run_command(&account, text).await;
         let command = text.split_whitespace().next().unwrap_or("").split('@').next().unwrap_or("").to_ascii_lowercase();
         let png = if matches!(command.as_str(), "/start" | "/menu") { self.home_png(&account).await } else { None };
-        self.show(account.id, chat, None, false, &card, png).await;
+        let shown = self.show(account.id, chat, None, false, &card, png).await;
+        // A pasted wallet's scan redraws the card it just got.
+        self.settle_anchor(account.id, chat, shown).await;
     }
 
     /// Sends a card. A disposable one is remembered, and deleted after
@@ -191,41 +193,40 @@ impl App {
     /// a picture. A picture replaces a picture in place; between a picture
     /// and text the old message is deleted and the new one sent, since
     /// Telegram cannot turn one into the other. When a picture cannot be
-    /// sent, the text screen is shown.
-    async fn show(self: &Arc<Self>, user: i64, chat: i64, over: Option<i64>, over_photo: bool, card: &Card, png: Option<Vec<u8>>) {
+    /// sent, the text screen is shown. Returns the message the screen is on.
+    async fn show(self: &Arc<Self>, user: i64, chat: i64, over: Option<i64>, over_photo: bool, card: &Card, png: Option<Vec<u8>>) -> Option<i64> {
         match (over, png) {
             (Some(message_id), Some(png)) if over_photo => {
-                if !edit_photo(self.tg.as_ref(), chat, message_id, png, card).await {
-                    delete(self.tg.as_ref(), chat, message_id).await;
-                    self.reply(user, chat, card).await;
-                }
-            }
-            (Some(message_id), Some(png)) => {
-                if send_photo(self.tg.as_ref(), chat, png, card).await.is_some() {
-                    delete(self.tg.as_ref(), chat, message_id).await;
+                if edit_photo(self.tg.as_ref(), chat, message_id, png, card).await {
+                    Some(message_id)
                 } else {
-                    edit(self.tg.as_ref(), chat, message_id, card).await;
+                    delete(self.tg.as_ref(), chat, message_id).await;
+                    self.reply(user, chat, card).await
                 }
             }
+            (Some(message_id), Some(png)) => match send_photo(self.tg.as_ref(), chat, png, card).await {
+                Some(sent) => {
+                    delete(self.tg.as_ref(), chat, message_id).await;
+                    Some(sent)
+                }
+                None => edit(self.tg.as_ref(), chat, message_id, card).await.then_some(message_id),
+            },
             // A text screen opened from the picture keeps the picture: only the
             // caption and buttons change. Too long for a caption, it goes as text.
             (Some(message_id), None) if over_photo => {
-                if !edit_caption(self.tg.as_ref(), chat, message_id, card).await {
+                if edit_caption(self.tg.as_ref(), chat, message_id, card).await {
+                    Some(message_id)
+                } else {
                     delete(self.tg.as_ref(), chat, message_id).await;
-                    self.reply(user, chat, card).await;
+                    self.reply(user, chat, card).await
                 }
             }
-            (Some(message_id), None) => {
-                edit(self.tg.as_ref(), chat, message_id, card).await;
-            }
-            (None, Some(png)) => {
-                if send_photo(self.tg.as_ref(), chat, png, card).await.is_none() {
-                    self.reply(user, chat, card).await;
-                }
-            }
-            (None, None) => {
-                self.reply(user, chat, card).await;
-            }
+            (Some(message_id), None) => edit(self.tg.as_ref(), chat, message_id, card).await.then_some(message_id),
+            (None, Some(png)) => match send_photo(self.tg.as_ref(), chat, png, card).await {
+                Some(sent) => Some(sent),
+                None => self.reply(user, chat, card).await,
+            },
+            (None, None) => self.reply(user, chat, card).await,
         }
     }
 
@@ -282,7 +283,14 @@ impl App {
             };
             let Some(prompt) = expired else { return };
             let Some((_, _, back)) = cards::prompt_text(&prompt.key) else { return };
-            let (_, card, _) = app.menu(&account, back).await;
+            // A question asked from a trader's page or an exchange's gives that screen back.
+            let card = if let Some(id) = prompt.key.strip_prefix("ask:").and_then(|id| id.parse::<EntityId>().ok()) {
+                app.trader_page(&account, id, None, None).await.ok()
+            } else if let Some(service) = prompt.key.strip_prefix("exname:") {
+                app.name_page(service, None).await.ok()
+            } else {
+                app.menu(&account, back).await.1
+            };
             if let Some(mut card) = card {
                 card.text = format!("⌛ That question timed out.\n\n{}", card.text);
                 edit(app.tg.as_ref(), prompt.chat, prompt.message_id, &card).await;
@@ -303,6 +311,18 @@ impl App {
             // The wizard carries on from a typed amount.
             self.prompts.lock().remove(&account.id);
             self.wizard_typed(account, &prompt.key["wz:".len()..], text).await
+        } else if let Some(id) = prompt.key.strip_prefix("ask:").and_then(|id| id.parse::<EntityId>().ok()) {
+            // A question about one trader: it goes to the brain, and the card
+            // goes back to the trader's page, saying the answer is coming.
+            self.prompts.lock().remove(&account.id);
+            self.ask_in_background(account, &format!("About E#{id}: {}", text.trim()));
+            let question: String = text.trim().chars().take(120).collect();
+            let banner = format!("🧠 Asked: <i>{}</i>\nThe answer comes as a message of its own.", esc(&question));
+            self.trader_page(account, id, None, Some(banner)).await.unwrap_or_else(problem)
+        } else if let Some(service) = prompt.key.strip_prefix("exname:") {
+            // An exchange's name typed after Other…: named as a button would.
+            self.prompts.lock().remove(&account.id);
+            if account.is_admin { self.name_exchange(account, service, text.trim()).await.0 } else { Card::text("Only an admin can name an exchange.") }
         } else if back == "settings" {
             let reply = self.run_command(account, &format!("/set {} {}", prompt.key, text.trim())).await;
             if reply.text.starts_with("Usage") {
@@ -321,7 +341,6 @@ impl App {
                 "find" => self.find_entities(account, text).await.unwrap_or_else(problem),
                 // Ask: the text goes to the brain as any free text would.
                 "ask" => self.run_command(account, text).await,
-                key if key.starts_with("exname:") => self.run_command(account, &format!("/label {} cex_hot {}", &key["exname:".len()..], text.trim())).await,
                 key if key.starts_with("copy:") => {
                     let mut parts = key["copy:".len()..].splitn(2, ':');
                     let (id, field) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
@@ -331,7 +350,8 @@ impl App {
             };
             cards::with_nav(reply, back, None)
         };
-        edit(self.tg.as_ref(), prompt.chat, prompt.message_id, &card).await;
+        let shown = edit(self.tg.as_ref(), prompt.chat, prompt.message_id, &card).await;
+        self.settle_anchor(account.id, prompt.chat, shown.then_some(prompt.message_id)).await;
         if let Some(typed) = typed {
             delete(self.tg.as_ref(), prompt.chat, typed).await;
         }
@@ -343,21 +363,17 @@ impl App {
         let first = words.next().unwrap_or("");
         let args: Vec<&str> = words.collect();
         if !first.starts_with('/') {
+            // Several wallets and nothing else: an audit, one card for all.
+            if let Some(list) = wallet_list(text) {
+                return self.track_batch(account, &list).await.unwrap_or_else(problem);
+            }
             // A bare address is the commonest thing to send: track it.
             return if is_solana_address(first) {
                 self.cmd_track(account, first, &args.join(" ")).await.unwrap_or_else(problem)
             } else if self.brain().is_some() {
-                // Anything else is a question for the brain. It runs in the
-                // background: updates are handled one at a time, and an
-                // investigation can take a minute.
-                let (app, account, question) = (self.clone(), account.clone(), text.to_string());
-                tokio::spawn(async move {
-                    let answer = app.ask_brain(&account, &question).await;
-                    app.notifier.notify(account.id, &cards::brain_card(&answer)).await;
-                });
-                Card::disposable("🧠 Looking into it…")
+                self.ask_in_background(account, text)
             } else {
-                Card::disposable("Paste a Solana wallet address to track it. /start opens the menu, /help lists every command.")
+                Card::disposable("Paste a Solana wallet address to start a case. /start opens the menu, /help explains the rest.")
             };
         }
         let command = first.split('@').next().unwrap_or(first).to_ascii_lowercase();
@@ -379,7 +395,7 @@ impl App {
                 None => Ok(Card::text("Usage: <code>/entity ID</code>")),
             },
             "/wallet" => match args.first() {
-                Some(address) if is_solana_address(address) => self.cmd_wallet(address).await,
+                Some(address) if is_solana_address(address) => self.cmd_wallet(account, address).await,
                 _ => Ok(Card::text("Usage: <code>/wallet ADDRESS</code>")),
             },
             "/follow" => self.cmd_follow(account, &args).await,
@@ -405,6 +421,18 @@ impl App {
             card.ephemeral = true;
         }
         card
+    }
+
+    /// A question for the brain. It runs in the background: updates are
+    /// handled one at a time, and an investigation can take a minute. The
+    /// answer arrives as a message of its own.
+    fn ask_in_background(self: &Arc<Self>, account: &Account, question: &str) -> Card {
+        let (app, account, question) = (self.clone(), account.clone(), question.to_string());
+        tokio::spawn(async move {
+            let answer = app.ask_brain(&account, &question).await;
+            app.notifier.alert(account.id, &crate::bot::case::brain_card(&answer)).await;
+        });
+        Card::disposable("🧠 Looking into it…")
     }
 
     /// The home screen: where this user stands, and a button for every screen.
@@ -440,6 +468,7 @@ impl App {
         let back = match name {
             "budget" | "weights" | "help" | "paper" => "status",
             "labels" | "users" | "code" => "admin",
+            "entities" | "candidates" | "unnamed" => "forensics",
             "wallets" => "settings",
             _ => "home",
         };
@@ -449,6 +478,7 @@ impl App {
             "copy" => (String::new(), self.copy_section(account).await.ok().map(|card| cards::with_nav(card, "home", Some("copy")))),
             "wallets" => (String::new(), self.wallets_panel(account).await.ok()),
             "tools" => (String::new(), Some(cards::with_nav(cards::tools_card(), "home", None))),
+            "unnamed" => (String::new(), self.unnamed_page().await.ok().map(|card| cards::with_nav(card, "forensics", Some("unnamed")))),
             "status" => {
                 let health = self.run_command(account, "/health").await;
                 (String::new(), Some(cards::with_nav(cards::status_buttons(health), "home", Some("status"))))
@@ -504,18 +534,9 @@ impl App {
         Ok(self.store.follows_of_account(account).await?.into_iter().find(|f| f.entity_id == entity).map(|f| f.mode).unwrap_or(FollowMode::Off))
     }
 
-    /// The entity card as this account sees it.
+    /// The trader page as this account sees it.
     pub async fn entity_view(&self, account: &Account, id: EntityId) -> StoreResult<Card> {
-        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no entity E#{id}."))) };
-        let wallets = self.store.wallets_of(id).await?;
-        let follow = self.follow_mode(account.id, id).await?;
-        let trades = self.store.trades_of_entity(id, RECENT_TRADES).await?;
-        let mut card = cards::entity_card(&entity, &wallets, follow, &trades, self.now());
-        let deposits = cards::deposits_lines(&self.store.deposits_of(id).await?);
-        if !deposits.is_empty() {
-            card.text = format!("{}\n\n{}", card.text, deposits.join("\n"));
-        }
-        Ok(card)
+        self.trader_page(account, id, None, None).await
     }
 
     /// Reads a newly watched wallet's recent history in the background and
@@ -534,68 +555,20 @@ impl App {
         if !is_solana_address(address) {
             return Ok(Card::text("That is not a Solana address (32 bytes of base58)."));
         }
-        if let Some(label) = self.labels.get(address) {
-            return Ok(Card::text(format!("That address is labelled as a service: {} ({}). Services are not tracked as entities.", esc(&label.name), label.class)));
-        }
-        if let Some(existing) = self.store.wallet(address).await?
-            && let Some(entity_id) = existing.entity_id
-        {
-            if existing.state == WalletState::Linked {
-                // Already tracked: following it is all that is left to do.
-                if self.follow_mode(account.id, entity_id).await? == FollowMode::Off {
-                    self.store.set_follow(account.id, entity_id, FollowMode::Cards).await?;
-                }
-                let mut card = self.entity_view(account, entity_id).await?;
-                card.text = format!("✅ <b>Already tracked. You follow it now.</b>\n\n{}", card.text);
-                return Ok(card);
+        Ok(match self.track(account, address, label, None).await? {
+            Tracked::Service(label) => {
+                Card::text(format!("🏦 That address is labelled as a service: {} ({}). A service is never anyone's wallet, so it is not tracked.", esc(&label.name), label.class))
             }
-            return Ok(Card::text(format!("That wallet is {} for E#{entity_id}. An admin can attach it with <code>/link {} {entity_id}</code>.", existing.state, esc(address))));
-        }
-
-        let now = self.now();
-        let label = label.trim();
-        let label: String = if label.is_empty() { short(address) } else { label.chars().take(40).collect() };
-        let entity = self.store.create_entity(&label, account.id, now).await?;
-        self.store
-            .put_wallet(&Wallet {
-                address: address.to_string(),
-                entity_id: Some(entity.id),
-                state: WalletState::Linked,
-                score: 100,
-                linked_by: Some(LinkedBy::Root),
-                first_seen: now,
-                last_signature: None,
-            })
-            .await?;
-        self.store
-            .add_evidence(&NewEvidence {
-                wallet: address.to_string(),
-                entity_id: entity.id,
-                kind: "root".into(),
-                family: "manual".into(),
-                points: 100,
-                signatures: Vec::new(),
-                details: json!({ "by": account.id }),
-                source: "admin".into(),
-                observed_at: now,
-            })
-            .await?;
-        self.store.set_follow(account.id, entity.id, FollowMode::Cards).await?;
-        self.start_watching(address);
-        // Who funded it: the start of its trail, and the entity's funding habit.
-        self.enqueue("trace_back", address, Some(entity.id), json!({ "hops": 2 }), 20).await;
-        // Where its money went: deposit addresses and the wallets that share them.
-        let scan = if self.settings.scan_on_track {
-            self.enqueue("walk", address, Some(entity.id), json!({ "scan": true, "chat": account.id }), 60).await;
-            " A scan of its trail arrives here in a minute or two."
-        } else {
-            ""
-        };
-        log::info!("{} tracked {address} as {}", account.id, entity.tag());
-
-        let mut card = self.entity_view(account, entity.id).await?;
-        card.text = format!("✅ <b>Tracking started.</b> <i>Its recent history is being read now; cards begin with its next trade.{scan}</i>\n\n{}", card.text);
-        Ok(card)
+            Tracked::Following(id) => self.trader_page(account, id, None, Some("✅ <b>Already tracked. You follow it now.</b>".to_string())).await?,
+            Tracked::Known(wallet) => {
+                let banner = format!("ℹ️ This wallet is {} for E#{}.", wallet.state, wallet.entity_id.unwrap_or_default());
+                self.wallet_page(account, address, None, Some(banner)).await?
+            }
+            Tracked::Started(entity) => {
+                let banner = format!("✅ <b>Tracking started</b> as E#{}. {}", entity.id, cards::hint("Its alerts begin with its next trade."));
+                self.trader_page(account, entity.id, None, Some(banner)).await?
+            }
+        })
     }
 
     /// Every entity that is not retired, with its linked wallets and this user's follow.
@@ -617,30 +590,8 @@ impl App {
         Ok(cards::entities_card(&self.entity_rows(account).await?, page, None))
     }
 
-    pub(crate) async fn cmd_wallet(&self, address: &str) -> StoreResult<Card> {
-        let wallet = self.store.wallet(address).await?;
-        let entity = match wallet.as_ref().and_then(|w| w.entity_id) {
-            Some(id) => self.store.entity(id).await?,
-            None => None,
-        };
-        let evidence = self.store.evidence_of_wallet(address).await?;
-        let trades = self.store.trades_of_wallet(address, 6).await?;
-        let transfers = self.store.transfers_of_wallet(address, 8).await?;
-        let rows: Vec<TransferRow<'_>> = transfers.iter().map(|t| TransferRow { transfer: t, label: self.labels.get(&t.counterparty) }).collect();
-        let label = self.labels.get(address);
-        let view = WalletView { address, wallet: wallet.as_ref(), entity: entity.as_ref(), label: label.as_ref(), evidence: &evidence, trades: &trades, transfers: &rows };
-        let mut card = cards::wallet_card(&view, self.now());
-        if let Some(note) = self.store.doc("casenote", address).await? {
-            let reasons: Vec<String> = note.get("reasons").and_then(Value::as_array).map(|list| list.iter().filter_map(Value::as_str).map(|r| format!("• {}", esc(r))).collect()).unwrap_or_default();
-            card.text = format!(
-                "{}\n\n<b>Reviewer</b> · {} · confidence {:.0}%\n{}",
-                card.text,
-                esc(note.get("verdict").and_then(Value::as_str).unwrap_or("?")),
-                note.get("confidence").and_then(Value::as_f64).unwrap_or(0.0) * 100.0,
-                reasons.join("\n")
-            );
-        }
-        Ok(card)
+    pub(crate) async fn cmd_wallet(&self, account: &Account, address: &str) -> StoreResult<Card> {
+        self.wallet_page(account, address, None, None).await
     }
 
     async fn cmd_follow(&self, account: &Account, args: &[&str]) -> StoreResult<Card> {
@@ -649,7 +600,7 @@ impl App {
             return Ok(Card::text(usage));
         };
         if self.store.entity(id).await?.is_none() {
-            return Ok(Card::text(format!("There is no entity E#{id}.")));
+            return Ok(Card::text(format!("There is no trader E#{id}.")));
         }
         // An own size for this entity, in SOL; without one the /settings size applies.
         let key = format!("{}:{id}", account.id);
@@ -666,9 +617,9 @@ impl App {
 
     /// The entity, if this account may change it: its creator or an admin.
     async fn editable(&self, account: &Account, id: EntityId) -> StoreResult<Result<Entity, Card>> {
-        let Some(entity) = self.store.entity(id).await? else { return Ok(Err(Card::text(format!("There is no entity E#{id}.")))) };
+        let Some(entity) = self.store.entity(id).await? else { return Ok(Err(Card::text(format!("There is no trader E#{id}.")))) };
         if !account.is_admin && entity.created_by != account.id {
-            return Ok(Err(Card::text("Only the person who added this entity, or an admin, can change it.")));
+            return Ok(Err(Card::text("Only the person who added this trader, or an admin, can change it.")));
         }
         Ok(Ok(entity))
     }
@@ -727,9 +678,9 @@ impl App {
             return Ok(Card::text(usage));
         };
         if let Some(label) = self.labels.get(address) {
-            return Ok(Card::text(format!("That address is labelled as a service: {} ({}). It cannot be linked to an entity.", esc(&label.name), label.class)));
+            return Ok(Card::text(format!("That address is labelled as a service: {} ({}). It cannot be linked to a trader.", esc(&label.name), label.class)));
         }
-        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no entity E#{id}."))) };
+        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no trader E#{id}."))) };
         let now = self.now();
         let existing = self.store.wallet(address).await?;
         if let Some(old) = existing.as_ref().and_then(|w| w.entity_id).filter(|old| *old != id) {
@@ -754,7 +705,7 @@ impl App {
             .await?;
         self.start_watching(address);
         log::info!("{} linked {address} to {}", account.id, entity.tag());
-        self.entity_view(account, id).await
+        self.trader_page(account, id, None, Some(format!("🔗 {} linked to E#{id} by an admin.", crate::bot::cards::addr_link(address)))).await
     }
 
     async fn cmd_unlink(self: &Arc<Self>, account: &Account, args: &[&str]) -> StoreResult<Card> {
@@ -766,7 +717,8 @@ impl App {
         self.store.put_wallet(&Wallet { state: WalletState::Rejected, score: 0, linked_by: None, ..wallet }).await?;
         self.refresh.notify_one();
         log::info!("{} unlinked {address} from E#{id}", account.id);
-        self.entity_view(account, id).await
+        let banner = format!("❌ {} unlinked from E#{id} and ruled out: it will not be proposed for it again.", crate::bot::cards::addr_link(address));
+        self.trader_page(account, id, None, Some(banner)).await
     }
 
     async fn cmd_label(self: &Arc<Self>, args: &[&str]) -> StoreResult<Card> {
@@ -804,7 +756,7 @@ impl App {
             let exchange = label.name.split_whitespace().next().unwrap_or("exchange");
             let promoted = self.promote_unnamed(address, exchange).await?;
             if promoted > 0 {
-                settled = format!(" {} became {}.", crate::util::count(promoted, "deposit address", "deposit addresses"), if promoted == 1 { "a tripwire" } else { "tripwires" });
+                settled = format!(" {} now watched: anyone new who pays in is linked.", crate::util::count(promoted, "deposit address is", "deposit addresses are"));
             }
         }
         Ok(Card::text(format!("Labelled {} as {} ({}).{settled}", esc(&short(address)), esc(&label.name), label.class)))
@@ -853,125 +805,153 @@ impl App {
             self.clear_flow(account.id);
         }
         let parts: Vec<&str> = data.split(':').collect();
-        let (toast, card, in_place) = match parts.as_slice() {
-            // `e` opens an entity as a new message; `r` redraws the card it sits on.
-            [kind @ ("e" | "r"), id] => match entity_id_of(id) {
-                Some(id) => (String::new(), self.entity_view(&account, id).await.ok(), *kind == "r"),
-                None => ("Unknown entity.".to_string(), None, false),
-            },
-            ["f", id, mode] => match (entity_id_of(id), FollowMode::parse(mode)) {
-                (Some(id), Some(mode)) => {
-                    let done = self.store.set_follow(account.id, id, mode).await.is_ok();
-                    let toast = if !done {
-                        "Could not save that."
-                    } else if mode == FollowMode::Off {
-                        "Muted."
-                    } else if mode == FollowMode::Auto {
-                        "On auto: copied with your /settings."
+        // The forensics screens: a trader's case, its deposit addresses, a wallet.
+        let case = self.case_callback(&account, &parts, chat, message_id).await;
+        if case.is_some() {
+            // A case screen asks nothing, so a question left by one of its
+            // buttons (Cancel included) is dropped, as `m:` screens drop it.
+            // Kept, the next message would answer it: a pasted wallet would
+            // name an exchange, or go to the brain as a question.
+            self.prompts.lock().remove(&account.id);
+        }
+        let (toast, card, in_place) = match (case, parts.as_slice()) {
+            (Some(answer), _) => answer,
+            (None, parts) => match parts {
+                // `e` opens a trader as a new message; `r` redraws the card it sits on.
+                [kind @ ("e" | "r"), id] => match entity_id_of(id) {
+                    Some(id) => (String::new(), self.entity_view(&account, id).await.ok(), *kind == "r"),
+                    None => ("Unknown trader.".to_string(), None, false),
+                },
+                ["f", id, mode] => match (entity_id_of(id), FollowMode::parse(mode)) {
+                    (Some(id), Some(mode)) => {
+                        let done = self.store.set_follow(account.id, id, mode).await.is_ok();
+                        let toast = if !done {
+                            "Could not save that."
+                        } else if mode == FollowMode::Off {
+                            "Muted."
+                        } else if mode == FollowMode::Auto {
+                            "On auto: copied with your /settings."
+                        } else {
+                            "Following."
+                        };
+                        (toast.to_string(), self.entity_view(&account, id).await.ok(), true)
+                    }
+                    _ => ("Unknown button.".to_string(), None, false),
+                },
+                // Wallets: drawn in place; a step that asks for text answers onto this card.
+                ["wl", rest @ ..] => {
+                    let (toast, card) = self.wallet_callback(&account, rest).await;
+                    if let (Some(chat), Some(message_id)) = (chat, message_id) {
+                        self.place_flow(account.id, chat, message_id);
+                    }
+                    (toast, card, true)
+                }
+                // Close on the home screen removes it.
+                ["m", "close"] => {
+                    if let (Some(chat), Some(message_id)) = (chat, message_id) {
+                        delete(self.tg.as_ref(), chat, message_id).await;
+                    }
+                    (String::new(), None, true)
+                }
+                ["m", screen] => {
+                    // Leaving a question by any button drops it.
+                    self.prompts.lock().remove(&account.id);
+                    let (toast, card, picture) = self.menu(&account, screen).await;
+                    png = picture;
+                    (toast, card, true)
+                }
+                // A question about one trader, for the brain: typed next.
+                ["p", "ask", id] => match (entity_id_of(id), chat, message_id) {
+                    (Some(id), Some(chat), Some(message_id)) => {
+                        let key = format!("ask:{id}");
+                        let seq = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id: seq, asked_at: self.now() });
+                        self.expire_prompt_later(&account, seq);
+                        (String::new(), Some(cards::prompt_card(&key, None, None)), true)
+                    }
+                    _ => ("Unknown button.".to_string(), None, false),
+                },
+                // A setting's button: the question replaces the card, and the
+                // next plain message is the answer.
+                ["p", key] => match (cards::prompt_text(key), chat, message_id) {
+                    (Some(_), Some(chat), Some(message_id)) => {
+                        let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        self.prompts.lock().insert(account.id, Prompt { key: key.to_string(), chat, message_id, id, asked_at: self.now() });
+                        self.expire_prompt_later(&account, id);
+                        let now = cards::setting_now(&self.trade_settings(account.id).await, key);
+                        (String::new(), Some(cards::prompt_card(key, now.as_deref(), None)), true)
+                    }
+                    _ => ("Unknown button.".to_string(), None, false),
+                },
+                // The "Follow a trader" wizard: Custom asks for a typed amount.
+                ["wz", "q", field] => match (cards::prompt_text(&format!("wz:{field}")), chat, message_id) {
+                    (Some(_), Some(chat), Some(message_id)) => {
+                        let key = format!("wz:{field}");
+                        let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
+                        self.expire_prompt_later(&account, id);
+                        (String::new(), Some(cards::prompt_card(&key, None, None)), true)
+                    }
+                    _ => ("Unknown button.".to_string(), None, false),
+                },
+                ["wz", rest @ ..] => self.wizard_callback(&account, rest).await,
+                // A copy task's page and its buttons.
+                ["tk" | "tp" | "ta" | "td", ..] => self.task_callback(&account, parts).await,
+                // A copy setting's button: the value is typed next.
+                ["cq", id, field] => match (cards::prompt_text(&format!("copy:{id}:{field}")), chat, message_id) {
+                    (Some(_), Some(chat), Some(message_id)) => {
+                        let key = format!("copy:{id}:{field}");
+                        let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
+                        self.expire_prompt_later(&account, id);
+                        (String::new(), Some(cards::prompt_card(&key, None, None)), true)
+                    }
+                    _ => ("Unknown button.".to_string(), None, false),
+                },
+                // "Other…" under a deposit-address question: the exchange's name is typed.
+                ["lo", service] if !account.is_admin => ("Only an admin can name an exchange.".to_string(), None, false),
+                ["lo", service] => match (chat, message_id) {
+                    (Some(chat), Some(message_id)) => {
+                        let key = format!("exname:{service}");
+                        let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
+                        self.expire_prompt_later(&account, id);
+                        (String::new(), Some(cards::prompt_card(&key, None, None)), true)
+                    }
+                    _ => ("Unknown button.".to_string(), None, false),
+                },
+                // A toggle on the settings card: the same /live or /set a typed
+                // command runs, then the card is drawn again.
+                ["s", key, value] => {
+                    let command = if *key == "live" { format!("/live {value}") } else { format!("/set {key} {value}") };
+                    let reply = self.run_command(&account, &command).await;
+                    let toast = if *key == "live" {
+                        cards::toast_of(&reply.text)
+                    } else if reply.text.starts_with("Usage") {
+                        "That value was not taken.".to_string()
                     } else {
-                        "Following."
+                        "Saved.".to_string()
                     };
-                    (toast.to_string(), self.entity_view(&account, id).await.ok(), true)
+                    let card = self.run_command(&account, "/settings").await;
+                    (toast, Some(cards::with_nav(card, "home", Some("settings"))), true)
                 }
-                _ => ("Unknown button.".to_string(), None, false),
+                // Track and Trail under a wallet or a walk; Merge under a merge hint.
+                ["a", address] => (String::new(), Some(self.run_command(&account, address).await), false),
+                ["t", address] => (String::new(), Some(self.run_command(&account, &format!("/trail {address}")).await), false),
+                ["g", from, into] => (String::new(), Some(self.run_command(&account, &format!("/merge {from} {into}")).await), false),
+                other => self.more_callback(&account, other).await,
             },
-            // Wallets: drawn in place; a step that asks for text answers onto this card.
-            ["wl", rest @ ..] => {
-                let (toast, card) = self.wallet_callback(&account, rest).await;
-                if let (Some(chat), Some(message_id)) = (chat, message_id) {
-                    self.place_flow(account.id, chat, message_id);
-                }
-                (toast, card, true)
-            }
-            // Close on the home screen removes it.
-            ["m", "close"] => {
-                if let (Some(chat), Some(message_id)) = (chat, message_id) {
-                    delete(self.tg.as_ref(), chat, message_id).await;
-                }
-                (String::new(), None, true)
-            }
-            ["m", screen] => {
-                // Leaving a question by any button drops it.
-                self.prompts.lock().remove(&account.id);
-                let (toast, card, picture) = self.menu(&account, screen).await;
-                png = picture;
-                (toast, card, true)
-            }
-            // A setting's button: the question replaces the card, and the
-            // next plain message is the answer.
-            ["p", key] => match (cards::prompt_text(key), chat, message_id) {
-                (Some(_), Some(chat), Some(message_id)) => {
-                    let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    self.prompts.lock().insert(account.id, Prompt { key: key.to_string(), chat, message_id, id, asked_at: self.now() });
-                    self.expire_prompt_later(&account, id);
-                    let now = cards::setting_now(&self.trade_settings(account.id).await, key);
-                    (String::new(), Some(cards::prompt_card(key, now.as_deref(), None)), true)
-                }
-                _ => ("Unknown button.".to_string(), None, false),
-            },
-            // The "Follow a trader" wizard: Custom asks for a typed amount.
-            ["wz", "q", field] => match (cards::prompt_text(&format!("wz:{field}")), chat, message_id) {
-                (Some(_), Some(chat), Some(message_id)) => {
-                    let key = format!("wz:{field}");
-                    let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
-                    self.expire_prompt_later(&account, id);
-                    (String::new(), Some(cards::prompt_card(&key, None, None)), true)
-                }
-                _ => ("Unknown button.".to_string(), None, false),
-            },
-            ["wz", rest @ ..] => self.wizard_callback(&account, rest).await,
-            // A copy task's page and its buttons.
-            ["tk" | "tp" | "ta" | "td", ..] => self.task_callback(&account, &parts).await,
-            // A copy setting's button: the value is typed next.
-            ["cq", id, field] => match (cards::prompt_text(&format!("copy:{id}:{field}")), chat, message_id) {
-                (Some(_), Some(chat), Some(message_id)) => {
-                    let key = format!("copy:{id}:{field}");
-                    let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
-                    self.expire_prompt_later(&account, id);
-                    (String::new(), Some(cards::prompt_card(&key, None, None)), true)
-                }
-                _ => ("Unknown button.".to_string(), None, false),
-            },
-            // "Other…" under a deposit-address question: the exchange's name is typed.
-            ["lo", service] if !account.is_admin => ("Only an admin can name an exchange.".to_string(), None, false),
-            ["lo", service] => match (chat, message_id) {
-                (Some(chat), Some(message_id)) => {
-                    let key = format!("exname:{service}");
-                    let id = self.prompt_seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                    self.prompts.lock().insert(account.id, Prompt { key: key.clone(), chat, message_id, id, asked_at: self.now() });
-                    self.expire_prompt_later(&account, id);
-                    (String::new(), Some(cards::prompt_card(&key, None, None)), true)
-                }
-                _ => ("Unknown button.".to_string(), None, false),
-            },
-            // A toggle on the settings card: the same /live or /set a typed
-            // command runs, then the card is drawn again.
-            ["s", key, value] => {
-                let command = if *key == "live" { format!("/live {value}") } else { format!("/set {key} {value}") };
-                let reply = self.run_command(&account, &command).await;
-                let toast = if *key == "live" {
-                    cards::toast_of(&reply.text)
-                } else if reply.text.starts_with("Usage") {
-                    "That value was not taken.".to_string()
-                } else {
-                    "Saved.".to_string()
-                };
-                let card = self.run_command(&account, "/settings").await;
-                (toast, Some(cards::with_nav(card, "home", Some("settings"))), true)
-            }
-            // Track and Trail under a wallet or a walk; Merge under a merge hint.
-            ["a", address] => (String::new(), Some(self.run_command(&account, address).await), false),
-            ["t", address] => (String::new(), Some(self.run_command(&account, &format!("/trail {address}")).await), false),
-            ["g", from, into] => (String::new(), Some(self.run_command(&account, &format!("/merge {from} {into}")).await), false),
-            other => self.more_callback(&account, other).await,
         };
         answer_callback(self.tg.as_ref(), callback_id, &toast).await;
-        let (Some(card), Some(chat)) = (card, chat) else { return };
-        // A follow toggle redraws the entity card it sits on. Opening an
-        // entity from a trade card sends a new message, so the trade stays.
+        let (Some(card), Some(chat)) = (card, chat) else {
+            self.pending_anchor.lock().remove(&account.id);
+            return;
+        };
+        // A follow toggle redraws the trader page it sits on. Opening a
+        // trader from a trade card sends a new message, so the trade stays.
         let over = message_id.filter(|_| in_place);
-        self.show(account.id, chat, over, over_photo, &card, png).await;
+        let shown = self.show(account.id, chat, over, over_photo, &card, png).await;
+        // Track pressed under a wallet: its scan redraws the card it got.
+        self.settle_anchor(account.id, chat, shown).await;
     }
 }

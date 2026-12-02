@@ -187,7 +187,7 @@ impl App {
 
     /// A copy task's page: status, trader, size, results, and its buttons.
     pub(crate) async fn task_page(&self, account: &Account, id: EntityId) -> StoreResult<Card> {
-        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no entity E#{id}."))) };
+        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no trader E#{id}."))) };
         let settings = self.trade_settings(account.id).await;
         let task = self.copy_task(account.id, id).await;
         let follow = self.follow_mode(account.id, id).await?;

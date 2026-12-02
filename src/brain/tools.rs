@@ -15,6 +15,7 @@ use crate::model::*;
 use crate::obs::budget::Lane;
 use crate::review::casefile::sanitize;
 use crate::trail::Sweep;
+use crate::trail::payers::{payers_of, sweep_address};
 use crate::trail::walk::shares;
 use crate::util::is_solana_address;
 
@@ -56,7 +57,13 @@ pub fn schemas() -> Vec<Value> {
         ),
         tool(
             "deposit_test",
-            "Is this address an exchange deposit address? Says where it sweeps what it receives (a named exchange, an unnamed service, or nowhere) and who paid into it. A personal deposit address with few senders ties those senders to one owner. Up to 16 calls.",
+            "Is this address an exchange deposit address? Says where it sweeps what it receives (a named exchange, an unnamed service, or nowhere) and every wallet that paid into it, largest first, with the SOL and dollars it paid and its age in days when known. A personal deposit address with few payers ties those payers to one owner. Up to 16 calls, plus one per payer of unknown age.",
+            address.clone(),
+            &["address"],
+        ),
+        tool(
+            "behaviour",
+            "What a wallet does, from its latest 15 transactions: how many buys and sells, on which venues and apps (pump.fun, FOMO, Jupiter...), where most of its money goes and comes from, and its age. Use it to tell a trader's fresh wallet from a stranger's. About 16 calls; kept for 6 hours.",
             address.clone(),
             &["address"],
         ),
@@ -123,7 +130,7 @@ impl App {
     /// Runs one tool for `account`. `spent` is what this turn has spent in
     /// RPC credits so far; tools that read the chain refuse past the cap.
     pub(crate) async fn run_tool(self: &Arc<Self>, account: &Account, name: &str, args: &Value, spent: i64) -> Value {
-        let reads_chain = matches!(name, "service_check" | "funder" | "flows" | "deposit_test");
+        let reads_chain = matches!(name, "service_check" | "funder" | "flows" | "deposit_test" | "behaviour");
         if reads_chain && spent >= self.settings.agent_turn_credits {
             return error(format!("this question has spent its {} RPC calls; answer with what you have", self.settings.agent_turn_credits));
         }
@@ -137,6 +144,7 @@ impl App {
             "funder" => self.tool_funder(args).await,
             "flows" => self.tool_flows(args).await,
             "deposit_test" => self.tool_deposit_test(args).await,
+            "behaviour" => self.tool_behaviour(args).await,
             "scan" => match address_arg(args) {
                 Ok(address) if self.labels.get(&address).is_some() => Err(error("that address is a labelled service; a scan from it would reach everyone")),
                 Ok(address) => {
@@ -187,6 +195,7 @@ impl App {
             "first_funder": self.store.doc("funder", &address).await.map_err(fail)?.map(|d| sanitize(&d)),
             "deposit_address": deposit,
             "service": self.store.doc("service", &address).await.map_err(fail)?.and_then(|d| d.get("service").cloned()),
+            "age_days": self.born(&address).await.and_then(|b| b.age(self.now())).map(|s| s / 86_400),
         }))
     }
 
@@ -254,15 +263,54 @@ impl App {
         let sample = self.sample_wallet(&address, 30, 15, None, Lane::Forensics).await.map_err(|e| error(e.to_string()))?;
         let senders: Vec<String> = sample.senders().into_iter().map(str::to_string).collect();
         let personal = senders.len() <= self.settings.deposit_max_senders;
-        let sweeps = match self.sweep_target(&sample).await {
+        let sweep = self.sweep_target(&sample).await;
+        let sweeps = match &sweep {
             Some(Sweep::Named(exchange)) => json!({ "kind": "named_exchange", "exchange": exchange }),
             Some(Sweep::Unnamed(service)) => json!({ "kind": "unnamed_service", "service": service }),
             None => json!({ "kind": "none" }),
         };
         let deposit = sweeps["kind"] != "none" && personal;
-        Ok(
-            json!({ "address": address, "is_personal_deposit_address": deposit, "sweeps_to": sweeps, "senders": senders.iter().take(20).collect::<Vec<_>>(), "sender_count": senders.len(), "trades": sample.trades.len() }),
-        )
+        // Who paid in and how much, kept for the deposit screen too.
+        let book = crate::trail::payers::PayerBook { payers: payers_of(&sample), ..Default::default() };
+        if let Some(sweep) = &sweep {
+            let (exchange, to) = match sweep {
+                Sweep::Named(exchange) => (exchange.clone(), sweep_address(&sample)),
+                Sweep::Unnamed(service) => (crate::trail::UNNAMED.to_string(), Some(service.clone())),
+            };
+            self.record_payers(&address, &exchange, to.as_deref(), book.payers.clone()).await;
+        }
+        if deposit {
+            self.fill_born(&senders, self.settings.deposit_max_senders).await;
+        }
+        let now = self.now();
+        let mut payers = Vec::new();
+        let price = self.sol_usd().await;
+        for payer in book.by_volume(price).into_iter().take(20) {
+            let age = self.born(&payer.wallet).await.and_then(|b| b.age(now)).map(|s| (s as f64 / 86_400.0 * 10.0).round() / 10.0);
+            payers.push(json!({ "address": payer.wallet, "sol": payer.lamports as f64 / 1e9, "usd": payer.usd_raw as f64 / 1e6, "payments": payer.txs, "age_days": age }));
+        }
+        Ok(json!({ "address": address, "is_personal_deposit_address": deposit, "sweeps_to": sweeps, "payers": payers, "payer_count": senders.len(), "trades": sample.trades.len() }))
+    }
+
+    async fn tool_behaviour(&self, args: &Value) -> Result<Value, Value> {
+        let address = address_arg(args)?;
+        let profile = self.read_profile(&address).await.map_err(error)?;
+        let born = self.born(&address).await;
+        let money = |list: &[(String, u64, u64)]| {
+            list.iter().map(|(who, sol, usd)| json!({ "address": who, "sol": *sol as f64 / 1e9, "usd": *usd as f64 / 1e6, "label": label_of(self, who) })).collect::<Vec<_>>()
+        };
+        Ok(json!({
+            "address": address,
+            "transactions_read": profile.read,
+            "whole_history": profile.complete,
+            "buys": profile.buys,
+            "sells": profile.sells,
+            "venues_and_apps": profile.used.iter().map(|(name, n)| json!({ "name": name, "trades": n })).collect::<Vec<_>>(),
+            "sends_most_to": money(&profile.sends_to),
+            "paid_most_by": money(&profile.paid_by),
+            "age_days": born.and_then(|b| b.age(self.now())).map(|s| s / 86_400),
+            "busy": born.is_some_and(|b| b.full),
+        }))
     }
 
     async fn tool_propose(self: &Arc<Self>, account: &Account, args: &Value) -> Result<Value, Value> {

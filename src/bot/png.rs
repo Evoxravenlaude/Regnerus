@@ -204,7 +204,7 @@ pub fn home_card(view: &HomeCard) -> Result<Vec<u8>, String> {
     // Three counts.
     let gap = 24;
     let tile_w = (right - MARGIN - 2 * gap) / 3;
-    for (i, (value, label)) in [(view.following, "FOLLOWING"), (view.open, "OPEN COPIES"), (view.candidates, "CANDIDATES")].iter().enumerate() {
+    for (i, (value, label)) in [(view.following, "FOLLOWING"), (view.open, "OPEN COPIES"), (view.candidates, "TO CHECK")].iter().enumerate() {
         let x0 = MARGIN + i as i32 * (tile_w + gap);
         canvas.panel(x0, 396, x0 + tile_w, 540, 18, SURFACE);
         canvas.text(x0 + 32, 474, &value.to_string(), 56.0, true, TEXT, Align::Left);

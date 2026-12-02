@@ -25,18 +25,7 @@ impl App {
         match command {
             "/trail" => self.cmd_trail(account, args).await,
             "/map" => self.cmd_map(account, args).await,
-            "/candidates" => {
-                let mut rows = Vec::new();
-                for wallet in self.store.wallets_in_state(WalletState::Candidate).await? {
-                    let entity = match wallet.entity_id {
-                        Some(id) => self.store.entity(id).await?,
-                        None => None,
-                    };
-                    rows.push((wallet, entity));
-                }
-                rows.sort_by_key(|(wallet, _)| std::cmp::Reverse(wallet.score));
-                Ok(cards::candidates_card(&rows, crate::bot::commands::page_arg(args)))
-            }
+            "/candidates" => self.to_check_page(None, crate::bot::commands::page_arg(args)).await,
             "/confirm" => match args.first().filter(|a| is_solana_address(a)) {
                 Some(address) => Ok(Card::text(self.do_confirm(account, address).await?)),
                 None => Ok(Card::text("Usage: <code>/confirm ADDRESS</code>")),
@@ -49,7 +38,7 @@ impl App {
             "/split" => match args.first().filter(|a| is_solana_address(a)) {
                 Some(address) => match self.split_wallet(address, account.id).await? {
                     Some(entity) => self.entity_view(account, entity.id).await,
-                    None => Ok(Card::text("That wallet is not attached to an entity.")),
+                    None => Ok(Card::text("That wallet is not tied to a trader.")),
                 },
                 None => Ok(Card::text("Usage: <code>/split ADDRESS</code>")),
             },
@@ -146,7 +135,7 @@ impl App {
         Ok(Card::disposable(format!("🫧 <b>Building the holder map</b> of <code>{}</code>\n<i>It arrives here.</i>", esc(mint))))
     }
 
-    async fn do_confirm(self: &Arc<Self>, account: &Account, address: &str) -> StoreResult<String> {
+    pub(crate) async fn do_confirm(self: &Arc<Self>, account: &Account, address: &str) -> StoreResult<String> {
         if !account.is_admin {
             return Ok("Only an admin can confirm a wallet.".to_string());
         }
@@ -160,13 +149,13 @@ impl App {
         })
     }
 
-    async fn do_reject(self: &Arc<Self>, account: &Account, address: &str) -> StoreResult<String> {
+    pub(crate) async fn do_reject(self: &Arc<Self>, account: &Account, address: &str) -> StoreResult<String> {
         if !account.is_admin {
             return Ok("Only an admin can do that.".to_string());
         }
         Ok(match self.reject_wallet(address).await? {
             Some(entity) => format!("Done. {} is not E#{entity}'s and will not be proposed for it again.", crate::util::short(address)),
-            None => "That wallet is not attached to an entity.".to_string(),
+            None => "That wallet is not tied to a trader.".to_string(),
         })
     }
 
@@ -175,7 +164,7 @@ impl App {
             return Ok("No reviewer is configured. Set ANTHROPIC_API_KEY to turn it on.".to_string());
         }
         let Some(wallet) = self.store.wallet(address).await? else { return Ok("That wallet is not known to the bot.".to_string()) };
-        let Some(entity) = wallet.entity_id else { return Ok("That wallet is not attached to an entity.".to_string()) };
+        let Some(entity) = wallet.entity_id else { return Ok("That wallet is not tied to a trader.".to_string()) };
         self.enqueue("review", address, Some(entity), json!({ "forced": true }), 0).await;
         Ok("Queued for review. The verdict becomes a row of evidence on /wallet.".to_string())
     }
@@ -185,7 +174,7 @@ impl App {
             return Ok(Card::text("Usage: <code>/merge FROM INTO</code>: everything of entity FROM moves into entity INTO."));
         };
         if from == into || self.store.entity(from).await?.is_none() || self.store.entity(into).await?.is_none() {
-            return Ok(Card::text("Give two different entities that exist."));
+            return Ok(Card::text("Give two different traders that exist."));
         }
         let moved = self.merge_entities(from, into).await?;
         Ok(Card::text(format!("🔀 Merged. {} moved from E#{from} into E#{into}; E#{from} is retired. Open copies were not touched.", crate::util::count(moved, "wallet", "wallets"))))
@@ -229,7 +218,7 @@ impl App {
         let usage =
             "Usage: <code>/copy ID</code>, or <code>/copy ID KEY VALUE</code> with size SOL, pct 1-1000, weight 0.1x-10x, max SOL or off, mode buys|mirror|hold|breakeven, mincap 100k or off, reset.";
         let Some(id) = args.first().and_then(|a| entity_id_of(a)) else { return Ok(Card::text(usage)) };
-        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no entity E#{id}."))) };
+        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no trader E#{id}."))) };
         let mut task = self.copy_task(account.id, id).await;
         if let Some(key) = args.get(1).map(|k| k.to_ascii_lowercase()) {
             let value = args.get(2).map(|v| v.to_ascii_lowercase()).unwrap_or_default();
@@ -326,7 +315,7 @@ impl App {
     async fn cmd_copyable(self: &Arc<Self>, args: &[&str]) -> StoreResult<Card> {
         let usage = "Usage: <code>/copyable ID on</code>, <code>off</code> or <code>auto</code>. On and off pin the flag; auto hands it back to the paper results and clears a bait flag.";
         let (Some(id), Some(choice)) = (args.first().and_then(|a| entity_id_of(a)), args.get(1).map(|c| c.to_ascii_lowercase())) else { return Ok(Card::text(usage)) };
-        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no entity E#{id}."))) };
+        let Some(entity) = self.store.entity(id).await? else { return Ok(Card::text(format!("There is no trader E#{id}."))) };
         let key = id.to_string();
         match choice.as_str() {
             "on" | "off" => {
@@ -345,17 +334,59 @@ impl App {
         }
     }
 
+    /// Names the exchange behind a busy address, as `/label ADDRESS cex_hot
+    /// NAME` does, and says what that did: the card that replaces the
+    /// question, and a toast.
+    pub(crate) async fn name_exchange(self: &Arc<Self>, account: &Account, service: &str, name: &str) -> (Card, String) {
+        // The deposit addresses this name settles: the ones a tracked wallet paid into itself.
+        let waiting: Vec<String> = match self.store.docs(crate::trail::unnamed::HELD, "", 5_000).await {
+            Ok(held) => held
+                .into_iter()
+                .filter(|(_, r)| r.get("service").and_then(serde_json::Value::as_str) == Some(service) && r.get("direct").and_then(serde_json::Value::as_bool) == Some(true))
+                .map(|(address, _)| address)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+        let reply = self.run_command(account, &format!("/label {service} cex_hot {name}")).await;
+        if !reply.text.starts_with("Labelled") {
+            return (Card::text(format!("⚠️ {}", reply.text)), "Not labelled.".to_string());
+        }
+        let watched: Vec<String> = {
+            let mut out = Vec::new();
+            for address in waiting {
+                if self.store.deposit(&address).await.ok().flatten().is_some_and(|d| d.status == DepositStatus::Qualified) {
+                    out.push(address);
+                }
+            }
+            out
+        };
+        (crate::bot::case::named_card(name, service, watched.len(), &watched), format!("{name}."))
+    }
+
     /// Buttons `commands.rs` does not know. Returns the toast, a card, and
     /// whether the card replaces the message the button sits on.
     pub(crate) async fn more_callback(self: &Arc<Self>, account: &Account, parts: &[&str]) -> (String, Option<Card>, bool) {
         let done = |result: StoreResult<String>| (result.unwrap_or_else(|error| format!("Something went wrong: {error}")), None, false);
         match parts {
-            ["c", address] => done(self.do_confirm(account, address).await),
-            ["n", address] => done(self.do_reject(account, address).await),
+            // Under an alert: the decision, then the wallet's card in place of
+            // the alert, so it cannot be pressed twice.
+            ["c" | "n", address] => {
+                let confirm = parts[0] == "c";
+                let result = if confirm { self.do_confirm(account, address).await } else { self.do_reject(account, address).await };
+                match result {
+                    Ok(said) if account.is_admin => {
+                        let banner = format!("{} {}", if confirm { "✅" } else { "❌" }, esc(&said));
+                        let card = self.wallet_page(account, address, None, Some(banner)).await.ok();
+                        (said, card, true)
+                    }
+                    other => done(other),
+                }
+            }
             ["v", address] if account.is_admin => done(self.do_review(address).await),
             ["v", _] => ("Only an admin can ask for a review.".to_string(), None, false),
-            ["w", _] => ("It stays a candidate: watched, no cards.".to_string(), None, false),
-            ["y", address] => match self.cmd_wallet(address).await {
+            ["w", _] => ("It stays a candidate: watched, no alerts.".to_string(), None, false),
+            // A wallet opened from an answer or an old alert: a new message, so that one stays.
+            ["y", address] => match self.wallet_page(account, address, None, None).await {
                 Ok(card) => (String::new(), Some(card), false),
                 Err(error) => (format!("Something went wrong: {error}"), None, false),
             },
@@ -389,19 +420,19 @@ impl App {
             },
             // The exchange behind a held deposit address, picked from its question.
             ["lx" | "ln", ..] if !account.is_admin => ("Only an admin can name an exchange.".to_string(), None, false),
-            ["lx", service, index] => match index.parse::<usize>().ok().and_then(|i| cards::EXCHANGES.get(i)) {
+            ["lx", service, index] => match index.parse::<usize>().ok().and_then(|i| crate::bot::case::EXCHANGES.get(i)) {
                 Some(name) => {
-                    let reply = self.run_command(account, &format!("/label {service} cex_hot {name}")).await;
-                    (format!("{name}."), Some(Card::text(format!("✅ {}", reply.text))), true)
+                    let (card, toast) = self.name_exchange(account, service, name).await;
+                    (toast, Some(card), true)
                 }
                 None => ("Unknown exchange.".to_string(), None, false),
             },
             ["ln", service] => match self.dismiss_unnamed(service).await {
                 Ok(n) => {
                     let text = format!(
-                        "🚫 {} is not an exchange. {} set aside, not tripwires; the senders they gave evidence against stay leads.",
+                        "🚫 {} is not an exchange.\n{}",
                         esc(&crate::util::short(service)),
-                        crate::util::count(n, "deposit address", "deposit addresses")
+                        cards::hint(&format!("{} set aside, not watched. Wallets that paid in keep their points but are not linked.", crate::util::count(n, "deposit address", "deposit addresses")))
                     );
                     ("Set aside.".to_string(), Some(Card::text(text)), true)
                 }

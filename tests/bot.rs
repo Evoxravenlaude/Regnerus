@@ -26,7 +26,7 @@ async fn a_stranger_gets_the_private_notice_and_nothing_else() {
 async fn an_admin_gets_help_with_the_admin_section_and_others_without() {
     let h = harness();
     let home = h.say(ADMIN, "/start").await.remove(0);
-    assert!(home.contains("Regnerus") && home.contains("/track"), "{home}");
+    assert!(home.contains("Regnerus") && home.contains("Paste a Solana wallet"), "{home}");
     assert!(h.tg.last_buttons(ADMIN).iter().any(|(_, data)| data == "m:admin"), "the home screen gives an admin the Admin button");
     let help = h.say(ADMIN, "/help").await.remove(0);
     assert!(help.contains("/track") && help.contains("<b>Admin</b>") && help.contains("/link"));
@@ -55,14 +55,15 @@ async fn an_invite_code_admits_exactly_as_many_people_as_it_says() {
     let other = h.say(ADMIN, "/code 3").await.remove(0);
     assert!(other.contains("good 3 times") && !other.contains(&code));
     // Someone already in does not need a code again.
-    assert!(h.say(FRIEND, "/start").await[0].contains("/track"));
+    assert!(h.say(FRIEND, "/start").await[0].contains("Paste a Solana wallet"));
 }
 
 #[tokio::test(start_paused = true)]
 async fn pasting_an_address_creates_an_entity_with_a_root_wallet() {
     let h = harness();
     let reply = h.say(ADMIN, WALLET).await.remove(0);
-    for part in ["Tracking started", "<b>E#1 FwyS…Mcb4</b> · tracking", "You follow it", "<b>Wallets (1)</b>", "linked (root)", "None seen yet."] {
+    for part in ["Tracking started", "<b>E#1 FwyS…Mcb4</b> · tracking", "· tracking · 🔔 followed", "🔗 1 wallet · started from", "🏦 Cash-outs: not scanned yet", "🟡 To check: <b>0</b>"]
+    {
         assert!(reply.contains(part), "missing {part:?} in:\n{reply}");
     }
     let entity = h.store.entity(1).await.unwrap().unwrap();
@@ -73,7 +74,10 @@ async fn pasting_an_address_creates_an_entity_with_a_root_wallet() {
     assert_eq!((evidence.len(), evidence[0].kind.as_str(), evidence[0].details.clone()), (1, "root", json!({ "by": ADMIN })));
     assert_eq!(h.store.follows_of_account(ADMIN).await.unwrap()[0].mode, FollowMode::Cards);
     assert!(h.rpc.calls.lock().iter().any(|c| c.starts_with(&format!("sigs:{WALLET}"))), "its history is read in the background");
-    assert_eq!(&h.tg.last_buttons(ADMIN)[..3], &[("Mute".to_string(), "f:1:off".to_string()), ("Auto-copy".to_string(), "f:1:auto".to_string()), ("Refresh".to_string(), "r:1".to_string())]);
+    let buttons = h.tg.last_buttons(ADMIN);
+    for wanted in [("🔕 Mute", "f:1:off"), ("⚡ Auto-copy", "f:1:auto"), ("🔄 Refresh", "r:1"), ("🟡 To check", "tc:1"), ("🔗 Wallets (1)", "lw:1"), ("📈 Trades", "tr:1")] {
+        assert!(buttons.contains(&(wanted.0.to_string(), wanted.1.to_string())), "missing {wanted:?} in {buttons:?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -95,10 +99,10 @@ async fn bad_input_gets_a_usage_line_not_an_error() {
         ("/track notanaddress", "not a Solana address"),
         ("/entity", "Usage"),
         ("/entity abc", "Usage"),
-        ("/entity 99", "There is no entity E#99"),
+        ("/entity 99", "There is no trader E#99"),
         ("/wallet nope", "Usage"),
         ("/follow 1", "Usage"),
-        ("/follow 99 cards", "There is no entity E#99"),
+        ("/follow 99 cards", "There is no trader E#99"),
         ("/rename 1", "Usage"),
         ("/retire", "Usage"),
         ("/link", "Usage"),
@@ -144,7 +148,7 @@ async fn link_and_unlink_move_a_wallet_and_its_evidence() {
     h.say(ADMIN, &format!("/track {OTHER} cabal")).await;
 
     let reply = h.say(ADMIN, &format!("/link {WALLET_2} E#1")).await.remove(0);
-    assert!(reply.contains("<b>Wallets (2)</b>") && reply.contains("linked (admin)"), "{reply}");
+    assert!(reply.contains("linked to E#1 by an admin") && reply.contains("🔗 2 wallets"), "{reply}");
     assert_eq!(h.store.evidence_of_wallet(WALLET_2).await.unwrap()[0].kind, "admin_link");
 
     // Moving it to another entity voids what tied it to the first.
@@ -155,13 +159,13 @@ async fn link_and_unlink_move_a_wallet_and_its_evidence() {
 
     // Unlinking keeps the row as rejected and voids the rest.
     let reply = h.say(ADMIN, &format!("/unlink {WALLET_2}")).await.remove(0);
-    assert!(reply.contains("rejected"), "{reply}");
+    assert!(reply.contains("unlinked from E#2 and ruled out"), "{reply}");
     let wallet = h.store.wallet(WALLET_2).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.entity_id, wallet.linked_by, wallet.score), (WalletState::Rejected, Some(2), None, 0));
     assert!(h.store.evidence_of_wallet(WALLET_2).await.unwrap().iter().all(|e| e.voided));
     assert!(h.say(ADMIN, &format!("/track {WALLET_2}")).await[0].contains("is rejected for E#2"), "a rejected wallet is not silently re-tracked");
     assert!(h.say(ADMIN, &format!("/unlink {MEME_MINT}")).await[0].contains("not known"));
-    assert!(h.say(ADMIN, &format!("/link {WALLET_2} 77")).await[0].contains("There is no entity E#77"));
+    assert!(h.say(ADMIN, &format!("/link {WALLET_2} 77")).await[0].contains("There is no trader E#77"));
 }
 
 #[test]
@@ -181,13 +185,13 @@ async fn follow_mute_and_the_buttons() {
     let h = harness();
     h.say(ADMIN, &format!("/track {WALLET} whale")).await;
 
-    assert!(h.say(ADMIN, "/follow 1 off").await[0].contains("You are not following it."));
-    assert_eq!(h.tg.last_buttons(ADMIN)[0], ("Follow".to_string(), "f:1:cards".to_string()));
+    assert!(h.say(ADMIN, "/follow 1 off").await[0].contains("· 🔕 not followed"));
+    assert!(h.tg.last_buttons(ADMIN).contains(&("🔔 Follow".to_string(), "f:1:cards".to_string())));
     // Auto, with and without a size of its own for this entity.
-    assert!(h.say(ADMIN, "/follow 1 auto 0.2").await[0].contains("You follow it on auto"));
+    assert!(h.say(ADMIN, "/follow 1 auto 0.2").await[0].contains("· ⚡ auto-copy"));
     assert_eq!(h.store.follows_of_account(ADMIN).await.unwrap()[0].mode, FollowMode::Auto);
     assert_eq!(h.store.doc("follow_size", "1:1").await.unwrap(), Some(json!(200_000_000u64)));
-    assert_eq!(h.tg.last_buttons(ADMIN)[1], ("Cards only".to_string(), "f:1:cards".to_string()));
+    assert!(h.tg.last_buttons(ADMIN).contains(&("🔔 Alerts only".to_string(), "f:1:cards".to_string())));
     assert!(h.say(ADMIN, "/follow 1 cards 0.2").await[0].contains("Usage"), "a size only goes with auto");
     h.say(ADMIN, "/follow 1 auto").await;
     assert_eq!(h.store.doc("follow_size", "1:1").await.unwrap(), None, "without a size the /settings size applies again");
@@ -199,7 +203,7 @@ async fn follow_mute_and_the_buttons() {
     assert_eq!(h.tg.toasts(), vec!["Following."]);
     let edits = h.tg.edits();
     assert_eq!((edits.len(), edits[0].0, edits[0].1), (1, ADMIN, 42));
-    assert!(edits[0].2.contains("You follow it"));
+    assert!(edits[0].2.contains("· 🔔 followed"));
     assert!(h.tg.sent().is_empty());
 
     // Refresh redraws in place; opening an entity from a trade card sends a new message.
@@ -234,7 +238,7 @@ async fn only_the_creator_or_an_admin_can_rename_or_retire() {
 
     assert!(h.say(FRIEND, "/retire 1").await[0].contains("· retired"));
     assert!(h.store.watched_wallets().await.unwrap().is_empty());
-    assert!(h.say(FRIEND, "/entities").await[0].contains("No entities yet"), "retired entities leave the list");
+    assert!(h.say(FRIEND, "/entities").await[0].contains("No traders yet"), "retired traders leave the list");
     assert!(h.say(FRIEND, "/revive 1").await[0].contains("· tracking"));
     assert_eq!(h.store.watched_wallets().await.unwrap().len(), 1);
 }
@@ -247,10 +251,11 @@ async fn entities_lists_each_with_wallet_count_and_follow_state() {
     h.say(ADMIN, &format!("/link {WALLET_2} 1")).await;
     h.say(FRIEND, &format!("/track {OTHER} cabal")).await;
     let list = h.say(ADMIN, "/entities").await.remove(0);
-    assert!(list.contains("<b>E#1 whale</b> · 2 wallets · following"), "{list}");
-    assert!(list.contains("<b>E#2 cabal</b> · 1 wallet · muted"), "{list}");
+    assert!(list.contains("🔔 <b>E#1 whale</b> · 2 wallets"), "{list}");
+    assert!(list.contains("🔕 <b>E#2 cabal</b> · 1 wallet"), "{list}");
     let buttons = h.tg.last_buttons(ADMIN);
-    assert_eq!(&buttons[..2], &[("🔔 E#1 whale · 2w".to_string(), "e:1".to_string()), ("🔕 E#2 cabal · 1w".to_string(), "e:2".to_string())]);
+    // A trader opens in place, with « Traders to come back.
+    assert_eq!(&buttons[..2], &[("🔔 E#1 whale".to_string(), "ev:1:t".to_string()), ("🔕 E#2 cabal".to_string(), "ev:2:t".to_string())]);
     assert!(buttons.contains(&("🔎 Find".to_string(), "p:find".to_string())));
 }
 
@@ -285,9 +290,9 @@ async fn stored_labels_are_loaded_over_the_seed_at_start() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn the_wallet_case_file_shows_evidence_trades_and_labelled_transfers() {
+async fn the_wallet_card_shows_why_and_its_history_is_a_tap_away() {
     let h = harness();
-    assert!(h.say(ADMIN, &format!("/wallet {WALLET}")).await[0].contains("Not known to the bot"));
+    assert!(h.say(ADMIN, &format!("/wallet {WALLET}")).await[0].contains("Not tracked"));
     h.say(ADMIN, &format!("/track {WALLET} whale")).await;
     h.say(ADMIN, &format!("/label {OTHER} cex_deposit binance")).await;
     let buy = h.rpc.put(&fixture("pump_buy"));
@@ -297,23 +302,29 @@ async fn the_wallet_case_file_shows_evidence_trades_and_labelled_transfers() {
     h.advance(600);
 
     let card = h.say(ADMIN, &format!("/wallet {WALLET}")).await.remove(0);
-    for part in [
-        &format!("<code>{WALLET}</code>") as &str,
-        "Linked to <b>E#1 whale</b> by root · score <b>100</b>",
-        "<b>Evidence</b>",
-        "the wallet this entity was started from <b>+100</b> · manual · admin",
-        "<b>Recent trades</b>",
-        "0.101 SOL → 3.5M",
-        "<b>Recent transfers</b>",
-        "0.5 SOL out to",
-        "(binance, cex_deposit)",
-    ] {
+    for part in [&format!("<code>{WALLET}</code>") as &str, "🔗 <b>E#1 whale</b>'s wallet · the wallet it was started from", "the wallet this trader was started from · <b>+100</b>"] {
         assert!(card.contains(part), "missing {part:?} in:\n{card}");
     }
-    assert_eq!(
-        h.tg.last_buttons(ADMIN),
-        vec![("E#1".to_string(), "e:1".to_string()), ("Trail".to_string(), format!("t:{WALLET}")), ("Solscan".to_string(), format!("https://solscan.io/account/{WALLET}"))]
-    );
+    assert!(!card.contains("manual") && !card.contains("Recent transfers"), "no families, and the history waits behind its button:\n{card}");
+    let buttons = h.tg.last_buttons(ADMIN);
+    for wanted in [
+        ("🔬 Behaviour".to_string(), format!("pf:{WALLET}")),
+        ("📜 History".to_string(), format!("wh:{WALLET}")),
+        ("🧭 Trail".to_string(), format!("t:{WALLET}")),
+        ("👤 E#1".to_string(), "ev:1".to_string()),
+        ("↗ Solscan".to_string(), format!("https://solscan.io/account/{WALLET}")),
+    ] {
+        assert!(buttons.contains(&wanted), "missing {wanted:?} in {buttons:?}");
+    }
+    assert!(!buttons.iter().any(|(_, d)| d.starts_with("no:")), "the wallet a trader was started from is never unlinked by a tap");
+
+    // History: its trades and transfers, the counterparty's label beside it.
+    h.press(ADMIN, &format!("wh:{WALLET}"), 3).await;
+    let history = h.tg.edits().pop().unwrap().2;
+    for part in ["<b>Trades</b>", "0.101 SOL → 3.5M", "<b>Transfers</b>", "0.5 SOL out to", "(binance, cex_deposit)"] {
+        assert!(history.contains(part), "missing {part:?} in:\n{history}");
+    }
+    assert!(last_edit_buttons(&h).contains(&("« Wallet".to_string(), format!("wc:{WALLET}"))));
 }
 
 #[tokio::test(start_paused = true)]
@@ -460,8 +471,7 @@ async fn the_home_screen_opens_every_screen_in_place_and_comes_back() {
     let h = harness();
     h.say(ADMIN, &format!("/track {WALLET} whale")).await;
     let home = h.say(ADMIN, "/start").await.remove(0);
-    for part in ["Regnerus", "├ Mode: <b>📄 Paper</b>", "├ Forensics: <b>1</b> entity · <b>0</b> candidates", "└ Copy: <b>0</b> tasks on auto · <b>0</b> open copies", "🕒 Updated <code>"]
-    {
+    for part in ["Regnerus", "├ Mode: <b>📄 Paper</b>", "├ Forensics: <b>1</b> trader · <b>0</b> to check", "└ Copy: <b>0</b> tasks on auto · <b>0</b> open copies", "🕒 Updated <code>"] {
         assert!(home.contains(part), "missing {part:?} in:\n{home}");
     }
     let buttons = h.tg.last_buttons(ADMIN);
@@ -479,9 +489,9 @@ async fn the_home_screen_opens_every_screen_in_place_and_comes_back() {
     h.press(ADMIN, "m:entities", 7).await;
     let edits = h.tg.edits();
     assert_eq!((edits.len(), edits[0].1, h.tg.sent().len()), (1, 7, 0));
-    assert!(edits[0].2.contains("<b>E#1 whale</b> · 1 wallet · following"), "{}", edits[0].2);
+    assert!(edits[0].2.contains("🔔 <b>E#1 whale</b> · 1 wallet"), "{}", edits[0].2);
     let nav = last_edit_buttons(&h);
-    assert!(nav.contains(&("« Back".to_string(), "m:home".to_string())) && nav.contains(&("🔄 Refresh".to_string(), "m:entities".to_string())), "{nav:?}");
+    assert!(nav.contains(&("« Back".to_string(), "m:forensics".to_string())) && nav.contains(&("🔄 Refresh".to_string(), "m:entities".to_string())), "{nav:?}");
 
     // Screens under Status go back to Status, not home.
     h.tg.clear();
@@ -586,7 +596,7 @@ async fn tools_track_find_and_page_without_typing_commands() {
     h.press(ADMIN, "p:find", 9).await;
     h.say(ADMIN, "WHA").await;
     let found = h.tg.edits().last().unwrap().2.clone();
-    assert!(found.contains("Entities found · WHA") && found.contains("E#1 whale"), "{found}");
+    assert!(found.contains("Traders found · WHA") && found.contains("E#1 whale"), "{found}");
     h.press(ADMIN, "p:find", 9).await;
     h.say(ADMIN, WALLET).await;
     assert!(h.tg.edits().last().unwrap().2.contains("E#1 whale"), "a wallet finds its entity");
@@ -599,7 +609,7 @@ async fn tools_track_find_and_page_without_typing_commands() {
         h.say(ADMIN, &format!("/track {} t{i}", addr(10 + i))).await;
     }
     let first = h.say(ADMIN, "/entities").await.remove(0);
-    assert!(first.contains("Entities (12)") && first.contains("E#10 t8") && !first.contains("E#11 t9"), "{first}");
+    assert!(first.contains("Traders (12)") && first.contains("E#10 t8") && !first.contains("E#11 t9"), "{first}");
     let buttons = h.tg.last_buttons(ADMIN);
     assert!(buttons.contains(&("1/2".to_string(), "m:entities 1".to_string())) && buttons.contains(&("Next ➡️".to_string(), "m:entities 2".to_string())), "{buttons:?}");
     h.press(ADMIN, "m:entities 2", 9).await;
@@ -612,7 +622,7 @@ async fn tools_track_find_and_page_without_typing_commands() {
 async fn track_and_trail_buttons_run_the_commands() {
     let h = harness();
     h.say(ADMIN, &format!("/wallet {WALLET}")).await;
-    assert!(h.tg.last_buttons(ADMIN).contains(&("Track".to_string(), format!("a:{WALLET}"))));
+    assert!(h.tg.last_buttons(ADMIN).contains(&("➕ Track".to_string(), format!("a:{WALLET}"))));
     h.press(ADMIN, &format!("a:{WALLET}"), 3).await;
     assert!(h.tg.last_to(ADMIN).contains("Tracking started"));
     assert_eq!(h.store.wallet(WALLET).await.unwrap().unwrap().entity_id, Some(1));
