@@ -344,7 +344,7 @@ impl App {
                         )
                         .await?;
                     }
-                    DepositStatus::Rejected => {}
+                    DepositStatus::Rejected | DepositStatus::Unwatched | DepositStatus::Removed => {}
                 }
             }
         }

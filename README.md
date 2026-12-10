@@ -105,6 +105,7 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 | `/rename`, `/retire`, `/revive`, `/pause`, `/resume`, `/health`, `/budget` | Housekeeping |
 | Admin: `/link`, `/unlink`, `/confirm`, `/merge FROM INTO`, `/split ADDRESS`, `/review ADDRESS` | Corrections to who is who |
 | Admin: `/label`, `/unlabel`, `/labels`, `/copyable ID on`, `off` or `auto`, `/weights apply` | Labels, the copyable flag, measured points |
+| Admin: `/unwatch ADDRESS`, `/unwatch ADDRESS remove`, `/watch ADDRESS` | A watched deposit address (👁): **stop watching** takes it off the stream, so new payers are no longer linked, and keeps everything it proved. **Remove** takes it off the trader for good: it leaves the trader's pages, the links it proved are taken back and each wallet is judged again without them, and nothing picks the address up again. `/watch` switches either back on and reads who paid in meanwhile. The same three are buttons on the deposit address's page (Remove asks first and says how many wallets it would unlink). `/unwatch` on an address that was funded and never used drops it from the dormant watch |
 | Admin: `/kill`, `/unkill`, `/code uses`, `/users` | Stop all new copies; access |
 
 ### Screens and delivery
@@ -158,7 +159,7 @@ src/
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   239 tests, a preview that prints every forensics screen, and a lab that runs the forensics on a real wallet
+tests/                   240 tests, a preview that prints every forensics screen, and a lab that runs the forensics on a real wallet
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.
@@ -175,7 +176,7 @@ LAB_WALLET=ADDRESS cargo test --test lab -- --ignored --nocapture   # the forens
 
 The lab pastes a real wallet as an admin would, runs the job queue against the real chain (answers cached on disk, nothing sent to Telegram, an in-memory store), prints every card and screen, and with `LAB_EXPECT=a,b,c` and `LAB_DEPOSITS=a,b` says which of the wallets and deposit addresses you traced by hand it found. `LAB_ASK=` asks the brain at the end.
 
-`classify`, `pipeline`, `bot`, `stream`, `budget`, `store` cover the watcher. `case` covers the forensics screens: payers by value and age, behaviour, deciding from a wallet's card, the exchange queue. `identity` covers the scoring rules, states, notices, merge and split. `trail` runs trace back, exit watch, the deposit test, tripwires, hop matching and the walk against a scripted chain. `history` covers the whole-history reading: a wallet funded months ago that pays back, a wallet found a generation on, one-time payment addresses, every payer of a deposit address, the built-in exchanges, the Money page and its lists, and a trader's possible wallets a page at a time. `cluster` covers co-buys, snipers, crowds, blocs, consensus and the holder map. `trader` covers transaction bytes (parse, vet, sign, verified with ed25519), the gate, the screen, and the copy path on paper and live against a fake venue. `review` covers the reviewer and calibration. `live` runs the real HTTP and WebSocket clients (RPC, stream, Jupiter, the Messages API, Doppler) against local servers.
+`classify`, `pipeline`, `bot`, `stream`, `budget`, `store` cover the watcher. `case` covers the forensics screens: payers by value and age, behaviour, deciding from a wallet's card, the exchange queue. `identity` covers the scoring rules, states, notices, merge and split. `trail` runs trace back, exit watch, the deposit test, tripwires, unwatching and removing one, hop matching and the walk against a scripted chain. `history` covers the whole-history reading: a wallet funded months ago that pays back, a wallet found a generation on, one-time payment addresses, every payer of a deposit address, the built-in exchanges, the Money page and its lists, and a trader's possible wallets a page at a time. `cluster` covers co-buys, snipers, crowds, blocs, consensus and the holder map. `trader` covers transaction bytes (parse, vet, sign, verified with ed25519), the gate, the screen, and the copy path on paper and live against a fake venue. `review` covers the reviewer and calibration. `live` runs the real HTTP and WebSocket clients (RPC, stream, Jupiter, the Messages API, Doppler) against local servers.
 
 ## What has not been checked, and known limits
 

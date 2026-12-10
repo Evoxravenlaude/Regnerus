@@ -272,6 +272,108 @@ async fn with_deposit(h: &Harness, deposit: &str, lamports: u64) -> String {
     sibling
 }
 
+async fn deposit_status(h: &Harness, deposit: &str) -> DepositStatus {
+    h.store.deposit(deposit).await.unwrap().unwrap().status
+}
+
+/// Whether a wallet is linked to E#1.
+async fn is_linked(h: &Harness, wallet: &str) -> bool {
+    h.store.wallet(wallet).await.unwrap().is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(1))
+}
+
+#[tokio::test]
+async fn an_admin_can_stop_watching_a_deposit_address_or_remove_it_and_put_it_back() {
+    use regnerus::chain::solana::stream::AddressSource;
+    let h = tracked().await;
+    let deposit = addr(20);
+    let sibling = with_deposit(&h, &deposit, 5 * SOL).await;
+    h.advance(120);
+    h.work().await;
+    let markup = || h.tg.of("editMessageText").pop().unwrap()["reply_markup"].to_string();
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Qualified);
+    assert!(h.app.addresses().await.contains(&deposit) && is_linked(&h, &sibling).await);
+
+    // Its page offers both to an admin, and neither to anyone else.
+    h.press(FRIEND, &format!("dp:{deposit}:v:e1"), 50).await;
+    assert!(!markup().contains("uw:") && !markup().contains("ua:"), "{}", markup());
+    h.press(FRIEND, &format!("uw:{deposit}:e1"), 50).await;
+    assert!(h.tg.toasts().pop().unwrap().contains("Only an admin"));
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Qualified);
+    h.press(ADMIN, &format!("dp:{deposit}:v:e1"), 50).await;
+    assert!(markup().contains(&format!("uw:{deposit}:e1")) && markup().contains(&format!("ua:{deposit}:e1")), "{}", markup());
+
+    // Stop watching: off the stream, and what it proved stands.
+    h.press(ADMIN, &format!("uw:{deposit}:e1"), 50).await;
+    let screen = h.tg.edits().pop().unwrap().2;
+    assert!(screen.contains("Stopped watching") && screen.contains("🚫 not watched") && screen.contains("what was found before stands"), "{screen}");
+    assert!(markup().contains(&format!("rw:{deposit}:e1")) && markup().contains("ev:1"), "{}", markup());
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Unwatched);
+    assert!(!h.app.addresses().await.contains(&deposit) && is_linked(&h, &sibling).await);
+    let card = h.say(ADMIN, "/entity 1").await.remove(0);
+    assert!(card.contains("🚫 not watched"), "still on the trader's page, as what it is:\n{card}");
+    // A wallet that pays in now is nobody: nothing listens, and nothing is proven.
+    let stranger = addr(22);
+    h.rpc.transfer(&stranger, &deposit, 7 * SOL, "sigUnwatched", T0 + 9_000);
+    h.app.process_signature(&deposit, "sigUnwatched", true, false).await;
+    settle().await;
+    h.work().await;
+    assert!(!is_linked(&h, &stranger).await);
+    // Nor does anything switch it back on: not a new look at the trail.
+    h.say(ADMIN, &format!("/trail {WALLET}")).await;
+    h.work().await;
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Unwatched);
+
+    // Watch again: back on the stream, and who paid in meanwhile is read.
+    h.press(ADMIN, &format!("rw:{deposit}:e1"), 50).await;
+    assert!(h.tg.edits().pop().unwrap().2.contains("Watching") && h.app.addresses().await.contains(&deposit));
+    h.work().await;
+    assert!(is_linked(&h, &stranger).await, "the payer it missed is proven from its history");
+
+    // Remove asks first, and says what goes with it.
+    h.press(ADMIN, &format!("ua:{deposit}:e1"), 50).await;
+    let ask = h.tg.edits().pop().unwrap().2;
+    assert!(ask.contains("Remove this deposit address from E#1?") && ask.contains("2 wallets linked for paying into it are judged again"), "{ask}");
+    assert!(markup().contains(&format!("ud:{deposit}:e1")) && markup().contains(&format!("dp:{deposit}:v:e1")), "{}", markup());
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Qualified, "nothing happens until it is confirmed");
+    h.press(ADMIN, &format!("ud:{deposit}:e1"), 50).await;
+    let screen = h.tg.edits().pop().unwrap().2;
+    assert!(screen.contains("Removed") && screen.contains("2 wallets were judged again without it; 2 no longer linked") && screen.contains("🗑 removed"), "{screen}");
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Removed);
+    assert!(!h.app.addresses().await.contains(&deposit));
+    assert!(!is_linked(&h, &sibling).await && !is_linked(&h, &stranger).await, "the links it proved are taken back");
+    let card = h.say(ADMIN, "/entity 1").await.remove(0);
+    assert!(!card.contains(&regnerus::util::short(&deposit)), "gone from the trader's page:\n{card}");
+    // It stays removed: the trader paying in again does not bring it back.
+    h.rpc.transfer(WALLET, &deposit, SOL, "sigPaysAgain", T0 + 20_000);
+    h.rpc.transfer(&deposit, &hot(), SOL, "sigSweep3", T0 + 20_010);
+    h.app.process_signature(WALLET, "sigPaysAgain", true, false).await;
+    settle().await;
+    h.advance(120);
+    h.work().await;
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Removed);
+    assert!(!is_linked(&h, &sibling).await);
+
+    // Put back, by command this time: watched, and everyone who paid in is proven again.
+    let reply = h.say(ADMIN, &format!("/watch {deposit}")).await.join("\n");
+    assert!(reply.contains("back on E#1, watched"), "{reply}");
+    h.work().await;
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Qualified);
+    assert!(h.app.addresses().await.contains(&deposit) && is_linked(&h, &sibling).await && is_linked(&h, &stranger).await);
+
+    // The commands do the same, and say so when there is nothing to do.
+    assert!(h.say(ADMIN, &format!("/unwatch {deposit}")).await.join("\n").contains("Stopped watching"));
+    assert!(h.say(ADMIN, &format!("/unwatch {deposit}")).await.join("\n").contains("is not watched"));
+    assert!(h.say(ADMIN, &format!("/unwatch {deposit} remove")).await.join("\n").contains("Removed"));
+    assert_eq!(deposit_status(&h, &deposit).await, DepositStatus::Removed);
+    assert!(h.say(ADMIN, &format!("/unwatch {}", addr(77))).await.join("\n").contains("is not an address the bot watches"));
+    assert!(h.say(FRIEND, &format!("/unwatch {deposit}")).await.join("\n").contains("for admins"));
+    // An address funded and not used yet, watched until it moves, is dropped the same way.
+    let unused = addr(78);
+    h.store.put_doc("dormant", &unused, &serde_json::json!({ "entity": 1, "from": WALLET, "amount": SOL, "at": T0 }), T0).await.unwrap();
+    assert!(h.say(ADMIN, &format!("/unwatch {unused}")).await.join("\n").contains("funded and not used yet"));
+    assert_eq!(h.store.doc("dormant", &unused).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn paying_into_the_same_deposit_address_is_proof_and_the_address_becomes_a_tripwire() {
     let h = tracked().await;

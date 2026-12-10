@@ -313,6 +313,10 @@ impl App {
                 shared += usize::from(deposit.exchange != PAID_ONCE);
                 continue;
             }
+            // One an admin removed is not this trader's: it is on no list.
+            if deposit.status == DepositStatus::Removed {
+                continue;
+            }
             let book = self.payer_book(&deposit.address).await;
             let unnamed = deposit.exchange == UNNAMED;
             let held = if unnamed { self.store.doc(HELD, &deposit.address).await?.and_then(|d| d.get("service").and_then(Value::as_str).map(str::to_string)) } else { None };
@@ -334,8 +338,9 @@ impl App {
         }
         let rank = |status: DepositStatus| match status {
             DepositStatus::Qualified => 0,
-            DepositStatus::Pending => 1,
-            DepositStatus::Rejected => 2,
+            DepositStatus::Unwatched => 1,
+            DepositStatus::Pending => 2,
+            DepositStatus::Rejected | DepositStatus::Removed => 3,
         };
         for group in &mut groups {
             group.deposits.sort_by_key(|d| (rank(d.status), std::cmp::Reverse(d.payers)));
@@ -432,7 +437,7 @@ impl App {
                 Party::Exchange(exchange_title(&exchange))
             } else if let Some(label) = self.labels.get(who) {
                 Party::Service(label.name)
-            } else if let Some(deposit) = self.store.deposit(who).await?.filter(|d| d.exchange != PAID_ONCE) {
+            } else if let Some(deposit) = self.store.deposit(who).await?.filter(|d| d.exchange != PAID_ONCE && d.status != DepositStatus::Removed) {
                 Party::Deposit(exchange_title(&deposit.exchange), deposit.status)
             } else {
                 match self.store.wallet(who).await? {
@@ -921,6 +926,37 @@ impl App {
                 None => ("Unknown trader.".to_string(), None, false),
             },
             ["dp", key, sort, rest @ ..] => shown(self.deposit_page(account, key, *sort == "n", rest.first().copied()).await),
+            // 🗑 Remove on a deposit address asks first: it undoes links.
+            ["ua", address, rest @ ..] if is_solana_address(address) => {
+                if !account.is_admin {
+                    return Some(("🔒 Only an admin can change what is watched.".to_string(), None, false));
+                }
+                match self.store.deposit(address).await {
+                    Ok(Some(deposit)) => match self.proofs_of_deposit(&deposit).await {
+                        Ok(proofs) => (String::new(), Some(remove_deposit_card(address, deposit.entity_id, proofs.len(), rest.first().copied())), true),
+                        Err(error) => (format!("Something went wrong: {error}"), None, false),
+                    },
+                    Ok(None) => ("That deposit address is not known to the bot.".to_string(), None, false),
+                    Err(error) => (format!("Something went wrong: {error}"), None, false),
+                }
+            }
+            // 🚫 Stop watching, 👁 Watch again / ↩️ Put back, and 🗑 Yes, remove it.
+            ["uw" | "rw" | "ud", address, rest @ ..] if is_solana_address(address) => {
+                if !account.is_admin {
+                    return Some(("🔒 Only an admin can change what is watched.".to_string(), None, false));
+                }
+                let done = if parts[0] == "ud" { self.remove_deposit(address).await } else { self.set_watch(address, parts[0] == "rw").await };
+                match done {
+                    Ok(said) => {
+                        let card = self.deposit_page(account, address, false, rest.first().copied()).await.ok().map(|mut card| {
+                            card.text = format!("{}\n\n{}", esc(&said), card.text);
+                            card
+                        });
+                        (said, card, true)
+                    }
+                    Err(error) => (format!("Something went wrong: {error}"), None, false),
+                }
+            }
             ["dr", address] if is_solana_address(address) => match (chat, message_id) {
                 (Some(chat), Some(message_id)) => {
                     self.reread_deposit(account, address, chat, message_id);

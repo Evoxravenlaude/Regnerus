@@ -50,6 +50,10 @@ impl App {
             self.store.delete_doc(DORMANT, address).await?;
             return Ok(JobEnd::Done);
         }
+        // Its record is gone: an admin stopped the watch.
+        if self.store.doc(DORMANT, address).await?.is_none() {
+            return Ok(JobEnd::Done);
+        }
         let seen = App::payload_u64(job, "seen") as usize;
         let rows = self.rpc.get_signatures(address, None, LISTING, Lane::Forensics).await?;
         if rows.len() > seen {

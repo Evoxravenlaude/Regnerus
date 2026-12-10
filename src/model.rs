@@ -297,8 +297,12 @@ pub struct NewJob {
 
 text_enum!(
     /// `Qualified` passed the deposit test and is a tripwire. `Rejected`
-    /// has too many senders to be one person's address.
-    DepositStatus { Pending => "pending", Qualified => "qualified", Rejected => "rejected" }
+    /// has too many senders to be one person's address. `Unwatched` was a
+    /// tripwire until an admin switched its watch off: nothing found before
+    /// is undone, and nothing switches it back on but an admin. `Removed`
+    /// was taken off the trader by an admin, with the links it had proved:
+    /// the record stays so the address is not picked up again.
+    DepositStatus { Pending => "pending", Qualified => "qualified", Rejected => "rejected", Unwatched => "unwatched", Removed => "removed" }
 );
 
 /// An exchange deposit address an entity has paid into.

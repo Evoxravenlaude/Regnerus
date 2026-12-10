@@ -225,6 +225,8 @@ impl App {
             .await
             .map_err(fail)?
             .into_iter()
+            // One an admin removed is not this trader's.
+            .filter(|d| d.status != DepositStatus::Removed)
             .take(20)
             .map(|d| json!({ "address": d.address, "exchange": crate::bot::case::exchange_title(&d.exchange), "status": d.status.as_str(), "senders": d.senders }))
             .collect();

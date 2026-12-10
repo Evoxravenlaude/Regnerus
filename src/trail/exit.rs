@@ -111,6 +111,97 @@ impl App {
         Ok(proofs)
     }
 
+    /// An admin switches the watch on an address off (`on` false) or back
+    /// on, and gets told what happened. A watched deposit address (a
+    /// tripwire) leaves the stream: new payers are no longer linked, and
+    /// what was found before stands. Watched again, everyone who paid in
+    /// meanwhile is read. An address funded and not used yet, watched until
+    /// it moves, is simply dropped.
+    pub async fn set_watch(self: &Arc<Self>, address: &str, on: bool) -> StoreResult<String> {
+        let name = crate::util::short(address);
+        let Some(deposit) = self.store.deposit(address).await? else {
+            if !on && self.store.doc(super::dormant::DORMANT, address).await?.is_some() {
+                self.store.delete_doc(super::dormant::DORMANT, address).await?;
+                return Ok(format!("Stopped watching {name}. It was funded and not used yet; its first move will go unnoticed."));
+            }
+            return Ok(format!("{name} is not an address the bot watches."));
+        };
+        let said = match (deposit.status, on) {
+            (DepositStatus::Qualified, false) => {
+                self.store.put_deposit(&DepositAddr { status: DepositStatus::Unwatched, ..deposit.clone() }).await?;
+                format!("Stopped watching {name}. New payers are no longer linked to E#{}; what was found before stands.", deposit.entity_id)
+            }
+            (DepositStatus::Unwatched | DepositStatus::Removed, true) => {
+                self.store.put_deposit(&DepositAddr { status: DepositStatus::Qualified, ..deposit.clone() }).await?;
+                // Whoever paid in while it was off is read from its history,
+                // and everyone who ever did is proven again where a removal
+                // had taken that back.
+                self.enqueue("payers", address, Some(deposit.entity_id), json!({ "again": true }), 0).await;
+                if deposit.status == DepositStatus::Removed {
+                    format!("Put {name} back on E#{}, watched. Everyone who paid into it is being read again.", deposit.entity_id)
+                } else {
+                    format!("Watching {name} again. Anyone who paid in meanwhile is being read.")
+                }
+            }
+            (DepositStatus::Qualified, true) => return Ok(format!("{name} is watched already.")),
+            (DepositStatus::Unwatched, false) => return Ok(format!("{name} is not watched.")),
+            (DepositStatus::Removed, false) => return Ok(format!("{name} was removed: it is not watched.")),
+            (DepositStatus::Pending | DepositStatus::Rejected, _) => return Ok(format!("{name} was never watched: only a trader's own deposit address at a named exchange is.")),
+        };
+        // The stream takes its addresses afresh.
+        self.refresh.notify_one();
+        log::info!("{address} of E#{}: watch {}", deposit.entity_id, if on { "on" } else { "off" });
+        Ok(said)
+    }
+
+    /// The proofs a deposit address gave that still stand: one for each
+    /// wallet tied to its trader for paying into it.
+    pub(crate) async fn proofs_of_deposit(&self, deposit: &DepositAddr) -> StoreResult<Vec<Evidence>> {
+        let rows = self.store.evidence_of_entity(deposit.entity_id).await?;
+        Ok(rows.into_iter().filter(|row| row.kind == kind::DEPOSIT_PROOF && !row.voided && row.details.get("deposit").and_then(Value::as_str) == Some(deposit.address.as_str())).collect())
+    }
+
+    /// An admin takes a watched deposit address off its trader: it was not
+    /// the trader's after all. It leaves the stream and the trader's pages,
+    /// the proofs it gave are taken back and each wallet is judged again
+    /// without them, and the record stays, marked, so nothing picks the
+    /// address up again. `set_watch(address, true)` puts it back.
+    pub async fn remove_deposit(self: &Arc<Self>, address: &str) -> StoreResult<String> {
+        let name = crate::util::short(address);
+        let Some(deposit) = self.store.deposit(address).await? else {
+            if self.store.doc(super::dormant::DORMANT, address).await?.is_some() {
+                self.store.delete_doc(super::dormant::DORMANT, address).await?;
+                return Ok(format!("Removed {name}: it was funded and not used yet, and is no longer waited on."));
+            }
+            return Ok(format!("{name} is not an address the bot watches."));
+        };
+        let entity = deposit.entity_id;
+        match deposit.status {
+            DepositStatus::Qualified | DepositStatus::Unwatched => {}
+            DepositStatus::Removed => return Ok(format!("{name} is removed already.")),
+            DepositStatus::Pending | DepositStatus::Rejected => return Ok(format!("{name} was never watched, so there is nothing to remove: it proves nothing as it is.")),
+        }
+        let proofs = self.proofs_of_deposit(&deposit).await?;
+        self.store.put_deposit(&DepositAddr { status: DepositStatus::Removed, ..deposit }).await?;
+        let mut unlinked = 0;
+        for row in &proofs {
+            self.store.void_evidence_row(row.id).await?;
+        }
+        for row in &proofs {
+            let was_linked = self.store.wallet(&row.wallet).await?.is_some_and(|w| w.state == WalletState::Linked);
+            self.rejudge(&row.wallet, entity).await?;
+            let still_linked = self.store.wallet(&row.wallet).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(entity));
+            unlinked += usize::from(was_linked && !still_linked);
+        }
+        self.refresh.notify_one();
+        log::info!("{address} removed from E#{entity} by an admin: {} proofs taken back, {unlinked} wallets unlinked", proofs.len());
+        Ok(match (proofs.len(), unlinked) {
+            (0, _) => format!("Removed {name} from E#{entity}. No wallet was linked for paying into it."),
+            (n, 0) => format!("Removed {name} from E#{entity}. {} judged again without it; all stay linked on other evidence.", crate::util::count(n, "wallet was", "wallets were")),
+            (n, gone) => format!("Removed {name} from E#{entity}. {} judged again without it; {gone} no longer linked.", crate::util::count(n, "wallet was", "wallets were")),
+        })
+    }
+
     /// Looks at the far end of an outgoing transfer and decides what it is.
     pub(crate) async fn job_inspect(self: &Arc<Self>, job: &Job) -> JobResult {
         let dest = job.subject.as_str();

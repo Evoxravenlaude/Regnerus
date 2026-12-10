@@ -87,7 +87,27 @@ pub fn deposit_state(status: DepositStatus, unnamed: bool) -> (&'static str, &'s
         (DepositStatus::Pending, true) => ("❓", "needs a name"),
         (DepositStatus::Pending, false) => ("🧭", "lead"),
         (DepositStatus::Rejected, _) => ("✕", "shared"),
+        (DepositStatus::Unwatched, _) => ("🚫", "not watched"),
+        (DepositStatus::Removed, _) => ("🗑", "removed"),
     }
+}
+
+/// Asked before a deposit address is removed from a trader: what goes with it.
+pub fn remove_deposit_card(address: &str, entity: EntityId, proofs: usize, from: Option<&str>) -> Card {
+    let from = tail(from);
+    let lines = [
+        format!("🗑 <b>Remove this deposit address from E#{entity}?</b>"),
+        addr_link(address),
+        String::new(),
+        "It leaves the stream and the trader's pages, and is not picked up again.".to_string(),
+        match proofs {
+            0 => "No wallet is linked for paying into it.".to_string(),
+            n => format!("{} linked for paying into it {} judged again without it: one with nothing else to go on is unlinked.", count(n, "wallet", "wallets"), if n == 1 { "is" } else { "are" }),
+        },
+        hint("To only stop new links and keep what was found, use 🚫 Stop watching. A removed address can be put back."),
+    ];
+    let keyboard = vec![vec![Button::callback("🗑 Yes, remove it", format!("ud:{address}{from}")).danger(), Button::callback("« Back", format!("dp:{address}:v{from}"))]];
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
 }
 
 /// One reason, in the few words a list has room for.
@@ -449,6 +469,8 @@ pub fn deposit_card(view: &DepositView) -> Card {
         (Some(DepositStatus::Pending), true) => "Waiting for the exchange's name. Until then payers get points, not links.".to_string(),
         (Some(DepositStatus::Pending), false) => "A lead further along the trail: payers get points, not links.".to_string(),
         (Some(DepositStatus::Rejected), _) => "Too many payers to be one person's: not used as evidence.".to_string(),
+        (Some(DepositStatus::Unwatched), _) => "Not watched: an admin switched it off. New payers are not linked; what was found before stands.".to_string(),
+        (Some(DepositStatus::Removed), _) => "Removed by an admin: not counted as this trader's, and the links it had proved were taken back.".to_string(),
         (None, _) => "Not saved to a trader. Track the wallet that paid in to watch it.".to_string(),
     }));
     lines.push(String::new());
@@ -489,6 +511,16 @@ pub fn deposit_card(view: &DepositView) -> Card {
         && let Some(service) = &view.held_for
     {
         keyboard.push(vec![Button::callback("🏷 Name the exchange", format!("la:{service}:{tag}")).success()]);
+    }
+    // An admin can take a tripwire off the stream, and put it back.
+    if view.is_admin {
+        let remove = Button::callback("🗑 Remove", format!("ua:{address}{from}")).danger();
+        match view.record.as_ref().map(|r| r.status) {
+            Some(DepositStatus::Qualified) => keyboard.push(vec![Button::callback("🚫 Stop watching", format!("uw:{address}{from}")), remove]),
+            Some(DepositStatus::Unwatched) => keyboard.push(vec![Button::callback("👁 Watch again", format!("rw:{address}{from}")).success(), remove]),
+            Some(DepositStatus::Removed) => keyboard.push(vec![Button::callback("↩️ Put back and watch", format!("rw:{address}{from}")).success()]),
+            _ => {}
+        }
     }
     keyboard.push(vec![Button::callback("🔄 Update", format!("dr:{address}")), Button::url("↗ Solscan", account_url(address))]);
     if let Some(row) = back_row(view.from.as_deref()) {

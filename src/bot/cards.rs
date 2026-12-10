@@ -634,6 +634,7 @@ pub fn help_card(is_admin: bool) -> Card {
         lines.push("<code>/merge FROM INTO</code> · <code>/split ADDRESS</code> · <code>/review ADDRESS</code>".to_string());
         lines.push("<code>/label ADDRESS class name</code> · <code>/unlabel ADDRESS</code> · <code>/labels</code>".to_string());
         lines.push(hint(&format!("classes: {}", LabelClass::all().iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "))));
+        lines.push("<code>/unwatch ADDRESS</code> stop watching a deposit address · <code>/unwatch ADDRESS remove</code> take it off the trader · <code>/watch ADDRESS</code>".to_string());
         lines.push("<code>/copyable ID on</code>, <code>off</code> or <code>auto</code> · <code>/weights apply</code>".to_string());
         lines.push("<code>/kill</code> · <code>/unkill</code> stop and restart all new copies".to_string());
         lines.push("<code>/code uses</code> make an invite code · <code>/users</code>".to_string());

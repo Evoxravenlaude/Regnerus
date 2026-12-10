@@ -377,8 +377,10 @@ impl App {
             };
         }
         let command = first.split('@').next().unwrap_or(first).to_ascii_lowercase();
-        let admin_only =
-            matches!(command.as_str(), "/link" | "/unlink" | "/label" | "/unlabel" | "/labels" | "/code" | "/users" | "/merge" | "/split" | "/confirm" | "/review" | "/copyable" | "/kill" | "/unkill");
+        let admin_only = matches!(
+            command.as_str(),
+            "/link" | "/unlink" | "/label" | "/unlabel" | "/labels" | "/code" | "/users" | "/merge" | "/split" | "/confirm" | "/review" | "/copyable" | "/kill" | "/unkill" | "/watch" | "/unwatch"
+        );
         if admin_only && !account.is_admin {
             return Card::disposable("🔒 That command is for admins.");
         }
@@ -411,6 +413,17 @@ impl App {
             "/label" => self.cmd_label(&args).await,
             "/unlabel" => self.cmd_unlabel(&args).await,
             "/labels" => Ok(cards::labels_card(&self.labels.all())),
+            // A watched address: off, off for good with what it proved, or on again.
+            "/watch" | "/unwatch" => match args.first() {
+                Some(address) if is_solana_address(address) => match (command.as_str(), args.get(1).copied()) {
+                    ("/watch", _) => self.set_watch(address, true).await.map(Card::text),
+                    ("/unwatch", Some("remove")) => self.remove_deposit(address).await.map(Card::text),
+                    _ => self.set_watch(address, false).await.map(Card::text),
+                },
+                _ => {
+                    Ok(Card::text("Usage: <code>/unwatch ADDRESS</code> stops watching it, <code>/unwatch ADDRESS remove</code> takes it off the trader, <code>/watch ADDRESS</code> watches it again"))
+                }
+            },
             "/code" => self.cmd_code(account, &args).await,
             "/users" => self.store.accounts().await.map(|accounts| cards::users_card(&accounts)),
             other => self.more_command(account, other, &args).await,
