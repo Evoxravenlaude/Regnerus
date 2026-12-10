@@ -127,6 +127,12 @@ fn provider_failed(error: &RpcError) -> bool {
     matches!(error, RpcError::Transport(_) | RpcError::Decode(_) | RpcError::RateLimited) || matches!(error, RpcError::Http(status) if *status >= 500 || *status == 401 || *status == 403)
 }
 
+/// What a provider said when it refused a call, short enough for a log line.
+fn said_of(text: &str) -> String {
+    let message = serde_json::from_str::<Value>(text).ok().and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string));
+    message.unwrap_or_else(|| text.to_string()).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(140).collect()
+}
+
 impl SolanaRpc {
     pub fn new(url: &str, commitment: Commitment, budget: Arc<Budget>) -> Result<Self, String> {
         let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(Duration::from_secs(20)).pool_max_idle_per_host(8).build().map_err(|e| e.to_string())?;
@@ -168,9 +174,13 @@ impl SolanaRpc {
     async fn post_once(&self, url: &str, body: &Value) -> Result<Value, RpcError> {
         let response = self.client.post(url).json(body).send().await.map_err(|e| RpcError::Transport(self.redact(e.to_string())))?;
         let status = response.status().as_u16();
+        let method = body.get("method").and_then(Value::as_str).unwrap_or("call");
         if status == 429 {
             let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
-            self.budget.on_rate_limited(retry_after);
+            // Who refused it: the provider, or something in front of it.
+            let server = response.headers().get("server").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let said = said_of(&self.redact(response.text().await.unwrap_or_default()));
+            self.budget.on_rate_limited(retry_after, &format!("{method} on {}: HTTP 429 {server} {said}", host_of(url)));
             return Err(RpcError::RateLimited);
         }
         if !(200..300).contains(&status) {
@@ -181,7 +191,7 @@ impl SolanaRpc {
             let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
             let message = error.get("message").and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
             if code == RPC_RATE_LIMITED {
-                self.budget.on_rate_limited(0.0);
+                self.budget.on_rate_limited(0.0, &format!("{method} on {}: {code} {}", host_of(url), said_of(&message)));
                 return Err(RpcError::RateLimited);
             }
             return Err(RpcError::Rpc { code, message });

@@ -7,7 +7,10 @@
 //! is refused once it is spent; the other two lanes are never refused.
 //!
 //! A 429 stands everything down for the `Retry-After`, cuts the rate, and
-//! the rate climbs back one step per clean minute.
+//! the rate climbs back one step per clean minute. Work starts again from
+//! an empty bucket, so no burst lands on a provider that is still counting
+//! the last one, and 429s that keep coming lengthen the pause instead of
+//! cutting the rate again and again.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -21,6 +24,9 @@ const RATE_LIMIT_BACKOFF_S: f64 = 5.0;
 const MAX_RATE_LIMIT_BACKOFF_S: f64 = 120.0;
 const BAN_MARGIN_S: f64 = 1.0;
 const BUDGET_CUT: f64 = 0.7;
+/// 429s closer together than this are one spell of trouble: the rate is
+/// cut once for it, and each further one doubles the pause.
+const SPELL_S: f64 = 30.0;
 const MIN_REQUESTS_PER_MIN: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -121,6 +127,7 @@ struct State {
     sent: VecDeque<Instant>,
     banned_until: Option<Instant>,
     ban_step_s: f64,
+    cut_at: Option<Instant>,
     changed_at: Option<Instant>,
     requests: u64,
     rate_limits: u64,
@@ -151,6 +158,7 @@ impl Budget {
                 sent: VecDeque::new(),
                 banned_until: None,
                 ban_step_s: RATE_LIMIT_BACKOFF_S,
+                cut_at: None,
                 changed_at: None,
                 requests: 0,
                 rate_limits: 0,
@@ -196,7 +204,7 @@ impl Budget {
                 if let Some(until) = state.banned_until.filter(|until| *until > now) {
                     until - now
                 } else {
-                    let elapsed = now.duration_since(state.refilled_at).as_secs_f64();
+                    let elapsed = now.saturating_duration_since(state.refilled_at).as_secs_f64();
                     state.tokens = (state.tokens + elapsed * state.rate_per_min / 60.0).min(state.burst);
                     state.refilled_at = now;
                     let needed = 1.0 + state.burst * lane.reserve();
@@ -223,40 +231,57 @@ impl Budget {
         }
     }
 
-    /// The provider answered 429. `retry_after_s` is its `Retry-After`, or 0.
-    pub fn on_rate_limited(&self, retry_after_s: f64) {
+    /// The provider answered 429. `retry_after_s` is its `Retry-After`, or 0;
+    /// `what` says which call was refused and what the provider said.
+    pub fn on_rate_limited(&self, retry_after_s: f64, what: &str) {
         let mut state = self.state.lock();
         let now = Instant::now();
         state.rate_limits += 1;
+        // Requests already in flight when the ban began come back 429 too;
+        // they are the same ban, not another reason to pause longer or cut.
+        let fresh = state.banned_until.is_none_or(|until| now >= until);
         let pause = if retry_after_s > 0.0 {
             retry_after_s + BAN_MARGIN_S
-        } else {
+        } else if fresh {
             let pause = state.ban_step_s;
             state.ban_step_s = (state.ban_step_s * 2.0).min(MAX_RATE_LIMIT_BACKOFF_S);
             pause
+        } else {
+            0.0
         };
-        // Requests already in flight when the ban began come back 429 too;
-        // they are the same ban, not another reason to cut.
-        let fresh = state.banned_until.is_none_or(|until| now >= until);
         let until = now + Duration::from_secs_f64(pause);
-        state.banned_until = Some(state.banned_until.map_or(until, |current| current.max(until)));
+        let until = state.banned_until.map_or(until, |current| current.max(until));
+        state.banned_until = Some(until);
+        // Work starts again from an empty bucket: a full one let go at once
+        // is a burst the provider answers with the next 429.
+        state.tokens = 0.0;
+        state.refilled_at = until;
         if !fresh {
             return;
         }
         let spent = state.sent.iter().filter(|at| now.duration_since(**at).as_secs_f64() <= 60.0).count() as f64;
+        let again = state.cut_at.is_some_and(|at| now.duration_since(at).as_secs_f64() < SPELL_S);
+        if again {
+            log::warn!("RPC rate limited again ({what}) after {spent:.0} requests in a minute; standing down {pause:.0}s, still {:.0} req/min", state.rate_per_min);
+            return;
+        }
         state.rate_per_min = (state.rate_per_min.min(spent.max(1.0)) * BUDGET_CUT).max(MIN_REQUESTS_PER_MIN.min(state.max_rate));
+        state.cut_at = Some(now);
         state.changed_at = Some(now);
-        log::warn!("RPC rate limited after {spent:.0} requests in a minute; standing down {pause:.0}s, then {:.0} req/min", state.rate_per_min);
+        log::warn!("RPC rate limited ({what}) after {spent:.0} requests in a minute; standing down {pause:.0}s, then {:.0} req/min", state.rate_per_min);
     }
 
-    /// A request succeeded. After a clean minute the rate climbs one step.
+    /// A request succeeded. After a clean minute the rate climbs one step,
+    /// and after a clean spell the pause starts small again.
     pub fn on_ok(&self) {
         let mut state = self.state.lock();
-        state.ban_step_s = RATE_LIMIT_BACKOFF_S;
+        let now = Instant::now();
+        if state.banned_until.is_none_or(|until| now >= until && now.duration_since(until).as_secs_f64() >= SPELL_S) {
+            state.ban_step_s = RATE_LIMIT_BACKOFF_S;
+        }
         if state.rate_per_min >= state.max_rate {
             return;
         }
-        let now = Instant::now();
         let since = [state.changed_at, state.banned_until].into_iter().flatten().max();
         if since.is_none_or(|at| now >= at && now.duration_since(at).as_secs_f64() >= 60.0) {
             let step = (state.max_rate / 10.0).max(1.0);

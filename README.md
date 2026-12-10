@@ -160,7 +160,7 @@ src/
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   242 tests, a preview that prints every forensics screen, and a lab that runs the forensics on a real wallet
+tests/                   243 tests, a preview that prints every forensics screen, and a lab that runs the forensics on a real wallet
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.

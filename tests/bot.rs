@@ -75,7 +75,8 @@ async fn pasting_an_address_creates_an_entity_with_a_root_wallet() {
     assert_eq!(h.store.follows_of_account(ADMIN).await.unwrap()[0].mode, FollowMode::Cards);
     assert!(h.rpc.calls.lock().iter().any(|c| c.starts_with(&format!("sigs:{WALLET}"))), "its history is read in the background");
     let buttons = h.tg.last_buttons(ADMIN);
-    for wanted in [("🔕 Mute", "f:1:off"), ("⚡ Auto-copy", "f:1:auto"), ("🔄 Refresh", "r:1"), ("🟡 To check", "tc:1"), ("🔗 Wallets (1)", "lw:1"), ("📈 Trades", "tr:1")] {
+    for wanted in [("🔕 Mute", "f:1:off"), ("⚡ Auto-copy", "f:1:auto"), ("« Traders", "m:entities"), ("🔄 Refresh", "r:1"), ("🟡 To check", "tc:1"), ("🔗 Wallets (1)", "lw:1"), ("📈 Trades", "tr:1")]
+    {
         assert!(buttons.contains(&(wanted.0.to_string(), wanted.1.to_string())), "missing {wanted:?} in {buttons:?}");
     }
 }

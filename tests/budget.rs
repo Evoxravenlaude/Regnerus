@@ -87,14 +87,14 @@ async fn a_429_stands_everything_down_then_the_rate_climbs_back() {
     for _ in 0..10 {
         budget.acquire(Lane::Watch, 1).await.unwrap();
     }
-    budget.on_rate_limited(10.0);
+    budget.on_rate_limited(10.0, "test");
     let snap = budget.snapshot();
     assert!(snap.banned_for_s > 10.0 && snap.banned_for_s <= 11.0, "Retry-After plus a margin: {}", snap.banned_for_s);
     assert_eq!(snap.rate_per_min, 30.0, "cut to 70% of what was being sent, floored at 30 a minute");
     assert_eq!(snap.rate_limits, 1);
 
     // A second 429 from a request already in flight is the same ban.
-    budget.on_rate_limited(10.0);
+    budget.on_rate_limited(10.0, "test");
     assert_eq!(budget.snapshot().rate_per_min, 30.0);
 
     // Even the copy lane waits out the ban.
@@ -119,16 +119,61 @@ async fn a_429_stands_everything_down_then_the_rate_climbs_back() {
 #[tokio::test(start_paused = true)]
 async fn a_429_without_retry_after_backs_off_in_doubling_steps() {
     let (budget, _) = budget(600.0, 40.0, 1_000_000);
-    budget.on_rate_limited(0.0);
+    budget.on_rate_limited(0.0, "test");
     assert!((budget.snapshot().banned_for_s - 5.0).abs() < 0.01);
     tokio::time::sleep(Duration::from_secs(6)).await;
-    budget.on_rate_limited(0.0);
+    budget.on_rate_limited(0.0, "test");
     assert!((budget.snapshot().banned_for_s - 10.0).abs() < 0.01);
-    // A success resets the step.
+    // A success right after the ban does not make the pause small again:
+    // other requests succeed while the provider is still refusing some.
     tokio::time::sleep(Duration::from_secs(11)).await;
     budget.on_ok();
-    budget.on_rate_limited(0.0);
+    budget.on_rate_limited(0.0, "test");
+    assert!((budget.snapshot().banned_for_s - 20.0).abs() < 0.01);
+    // A clean spell does.
+    tokio::time::sleep(Duration::from_secs(51)).await;
+    budget.on_ok();
+    budget.on_rate_limited(0.0, "test");
     assert!((budget.snapshot().banned_for_s - 5.0).abs() < 0.01);
+}
+
+/// Production, 2026-12-10: six 429s five seconds apart took 300 a minute
+/// down to 35, because each stand-down ended with a full bucket let go at
+/// once, and each 429 that burst earned cut the rate again.
+#[tokio::test(start_paused = true)]
+async fn repeated_429s_are_one_spell_and_work_resumes_without_a_burst() {
+    let (budget, _) = budget(300.0, 40.0, 1_000_000);
+    // A minute of work at the full rate.
+    for _ in 0..300 {
+        budget.acquire(Lane::Watch, 1).await.unwrap();
+    }
+    budget.on_rate_limited(0.0, "test");
+    let first = budget.snapshot().rate_per_min;
+    assert!(first > 150.0 && first < 300.0, "cut once: {first}");
+
+    // The stand-down is over: the bucket starts empty, so one request goes
+    // and the next waits its turn at the new rate. No burst.
+    let wait = waited(&budget, Lane::Copy).await;
+    assert!(wait >= Duration::from_secs(5), "the stand-down is waited out: {wait:?}");
+    let wait = waited(&budget, Lane::Copy).await;
+    assert!(wait >= Duration::from_millis(200), "the second request waits for a token: {wait:?}");
+
+    // Refused again within the spell: a longer pause, the same rate.
+    budget.on_ok();
+    budget.on_rate_limited(0.0, "test");
+    let snap = budget.snapshot();
+    assert_eq!(snap.rate_per_min, first, "not cut twice for one spell");
+    assert!((snap.banned_for_s - 10.0).abs() < 0.01, "the pause doubles: {}", snap.banned_for_s);
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    budget.on_ok();
+    budget.on_rate_limited(0.0, "test");
+    assert_eq!(budget.snapshot().rate_per_min, first);
+    assert!((budget.snapshot().banned_for_s - 20.0).abs() < 0.01);
+
+    // Still refused after the spell: the rate was too high, so it is cut again.
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    budget.on_rate_limited(0.0, "test");
+    assert!(budget.snapshot().rate_per_min < first);
 }
 
 #[tokio::test(start_paused = true)]

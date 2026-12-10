@@ -357,7 +357,9 @@ pub fn trader_card(view: &TraderView) -> Card {
         Some(from) => Button::callback("🔄 Refresh", format!("ev:{id}:{from}")),
         None => Button::callback("🔄 Refresh", format!("r:{id}")),
     };
-    let mut last = back_row(view.from.as_deref()).unwrap_or_default();
+    // A trader opened from a pasted wallet or an alert has no screen behind
+    // it: Back goes to the list of traders, so the page is never a dead end.
+    let mut last = back_row(view.from.as_deref()).unwrap_or_else(|| vec![Button::callback("« Traders", "m:entities")]);
     last.push(refresh);
     if view.is_admin {
         last.push(Button::callback("🗑 Remove", format!("rq:{id}{}", tail(view.from.as_deref()))).danger());
