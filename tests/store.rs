@@ -391,6 +391,39 @@ async fn later_phases(store: Arc<dyn Store>) {
     assert!(store.positions_of_account(1, 9_000_000_011).await.unwrap().is_empty());
     assert_eq!(store.positions_of_entity(e, PositionMode::Shadow).await.unwrap().iter().map(|p| p.id).collect::<Vec<_>>(), vec![shadow]);
 
+    // ---- removing a trader: every row of it goes, and nobody else's ----
+    store.put_wallet(&wallet(W2, Some(f), WalletState::Linked, Some(LinkedBy::Root), 10)).await.unwrap();
+    store.set_follow(1, e, FollowMode::Cards).await.unwrap();
+    store.set_follow(1, f, FollowMode::Cards).await.unwrap();
+    store.add_evidence(&row(W1, e, "direct_funding", 45)).await.unwrap();
+    store.set_signal_message(made.id, 1, 77).await.unwrap();
+    let paid = Transfer { signature: "sigPaid".into(), slot: 30, block_time: None, wallet: W1.into(), direction: Direction::Out, counterparty: W2.into(), mint: None, amount_raw: 5, decimals: 9 };
+    store.insert_transfer(&paid).await.unwrap();
+    store.insert_transfer(&Transfer { wallet: W2.into(), direction: Direction::In, counterparty: W1.into(), ..paid.clone() }).await.unwrap();
+    assert!(store.pending_jobs(e, &["trace_back"], i64::MAX).await.unwrap() > 0);
+    assert!(store.delete_entity(e).await.unwrap());
+    assert!(!store.delete_entity(e).await.unwrap(), "already gone");
+    assert_eq!(store.entity(e).await.unwrap(), None);
+    assert_eq!(store.wallet(W1).await.unwrap(), None, "its wallets are unknown again");
+    assert!(store.wallets_of(e).await.unwrap().is_empty() && store.evidence_of_entity(e).await.unwrap().is_empty());
+    assert!(store.evidence_of_wallet(W1).await.unwrap().iter().all(|r| r.entity_id == f), "what ties the wallet to another trader stays");
+    assert!(store.deposits_of(e).await.unwrap().is_empty() && store.deposit(DEPOSIT).await.unwrap().is_none());
+    assert!(store.follows_of_entity(e).await.unwrap().is_empty());
+    assert!(store.trades_of_entity(e, 10).await.unwrap().is_empty() && store.trades_of_wallet(W1, 10).await.unwrap().is_empty() && store.transfers_of_wallet(W1, 10).await.unwrap().is_empty());
+    assert_eq!(store.signal(made.id).await.unwrap(), None);
+    assert!(store.signal_messages(made.id).await.unwrap().is_empty());
+    assert_eq!(store.pending_jobs(e, &["trace_back", "inspect"], i64::MAX).await.unwrap(), 0, "its waiting jobs go with it");
+    assert!(store.positions_of_entity(e, PositionMode::Shadow).await.unwrap().is_empty(), "the bot's own shadow copies go");
+    assert_eq!(store.positions_of_account(1, 0).await.unwrap().len(), 2, "a user's copies stay as their history");
+    // The other trader keeps everything.
+    assert!(store.entity(f).await.unwrap().is_some());
+    assert_eq!((store.evidence_of_entity(f).await.unwrap().len(), store.wallets_of(f).await.unwrap().len(), store.follows_of_entity(f).await.unwrap().len()), (3, 1, 1));
+    assert_eq!((store.trades_of_wallet(W2, 10).await.unwrap().len(), store.transfers_of_wallet(W2, 10).await.unwrap().len()), (1, 1));
+    // An id is never handed out twice, so nothing left pointing at the old one finds a new owner.
+    assert!(store.create_entity("after", 1, 2_000).await.unwrap().id > f);
+    assert!(store.create_signal(&Signal { entity_id: f, ..made.clone() }).await.unwrap().id > made.id);
+    assert!(store.add_evidence(&row(W2, f, "two_way", 40)).await.unwrap() > funding);
+
     // ---- leases ----
     assert!(store.acquire_lease("executor", "a", 60, 100).await.unwrap());
     assert!(!store.acquire_lease("executor", "b", 60, 120).await.unwrap(), "held by someone else");

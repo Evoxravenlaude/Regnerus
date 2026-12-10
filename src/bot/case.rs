@@ -29,6 +29,7 @@ use crate::bot::cards::{
     PAGE_SIZE, account_url, addr_link, capitalised, fold, head, hint, link, mint_link, page_bounds, page_row, pager, pairs, sol_text, swap_line, trade_line, tree, tx_url, usd_text,
 };
 use crate::bot::telegram::{Button, Card};
+use crate::identity::remove::Removal;
 use crate::identity::score::{LINK_AT, Verdict, describe, kind};
 use crate::model::*;
 use crate::trail::UNNAMED;
@@ -267,6 +268,8 @@ pub struct TraderView {
     pub unused: usize,
     pub last_trade: Option<Trade>,
     pub brain: bool,
+    /// An admin is looking: they can remove the trader.
+    pub is_admin: bool,
     pub banner: Option<String>,
     pub from: Option<String>,
     pub now: i64,
@@ -356,8 +359,61 @@ pub fn trader_card(view: &TraderView) -> Card {
     };
     let mut last = back_row(view.from.as_deref()).unwrap_or_default();
     last.push(refresh);
+    if view.is_admin {
+        last.push(Button::callback("🗑 Remove", format!("rq:{id}{}", tail(view.from.as_deref()))).danger());
+    }
     keyboard.push(last);
     Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+/// Asked before a trader is removed for good: what goes with it. While
+/// real money is in a copy of it, there is nothing to confirm.
+pub fn remove_trader_card(removal: &Removal, from: Option<&str>) -> Card {
+    let id = removal.entity.id;
+    let mut lines = vec![format!("🗑 <b>Remove {} for good?</b>", esc(&removal.entity.tag())), String::new(), "Everything the bot keeps about it goes:".to_string()];
+    let possible = if removal.possible > 0 { format!(" and {} to check", removal.possible) } else { String::new() };
+    lines.push(format!("• 🔗 {}{possible}, off the stream", count(removal.linked, "wallet", "wallets")));
+    if removal.deposits > 0 {
+        lines.push(format!("• 🏦 {} and who pays into {}", count(removal.deposits, "deposit address", "deposit addresses"), if removal.deposits == 1 { "it" } else { "them" }));
+    }
+    if removal.followers > 0 {
+        lines.push(format!("• 🔔 {} and their copy settings for it", count(removal.followers, "follower", "followers")));
+    }
+    lines.push("• its trades, signals, money history and every proof".to_string());
+    if removal.paper_open > 0 {
+        lines.push(format!("• 📄 {} still open: closed at the price now", count(removal.paper_open, "paper copy is", "paper copies are")));
+    }
+    lines.push(String::new());
+    let back = Button::callback(
+        "« Back",
+        match from {
+            Some(from) => format!("ev:{id}:{from}"),
+            None => format!("e:{id}"),
+        },
+    );
+    if removal.live_open > 0 {
+        lines.push(format!(
+            "⚠️ <b>{} still open</b> on this trader. Close {} first (/positions): with the trader gone, nothing would follow its sells.",
+            count(removal.live_open, "live copy is", "live copies are"),
+            if removal.live_open == 1 { "it" } else { "them" }
+        ));
+        return Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![vec![back]] };
+    }
+    lines.push(hint(&format!("Its wallets become unknown to the bot: paste one to start the case again from nothing. To only stop watching and keep the case, use /retire {id}. Copies already closed stay in their owners' history.")));
+    Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![vec![Button::callback("🗑 Yes, remove it", format!("rd:{id}")).danger(), back]] }
+}
+
+/// What the confirm card becomes once the trader is gone.
+pub fn removed_trader_card(removal: &Removal) -> Card {
+    let mut went = vec![count(removal.linked + removal.possible, "wallet", "wallets")];
+    if removal.deposits > 0 {
+        went.push(count(removal.deposits, "deposit address", "deposit addresses"));
+    }
+    if removal.followers > 0 {
+        went.push(count(removal.followers, "follower", "followers"));
+    }
+    let lines = [format!("🗑 <b>{} is removed.</b>", esc(&removal.entity.tag())), format!("Gone with it: {}.", went.join(", ")), hint("Paste one of its wallets to start the case again from nothing.")];
+    Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![vec![Button::callback("🏠 Home", "m:home")]] }
 }
 
 /// Every cash-out of a trader, grouped by exchange.

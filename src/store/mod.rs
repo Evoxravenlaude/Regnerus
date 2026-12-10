@@ -51,6 +51,11 @@ pub trait Store: Send + Sync {
     async fn entities(&self) -> StoreResult<Vec<Entity>>;
     async fn rename_entity(&self, id: EntityId, label: &str) -> StoreResult<bool>;
     async fn set_entity_status(&self, id: EntityId, status: EntityStatus) -> StoreResult<bool>;
+    /// Removes a trader and every row kept for it: its wallets, proofs,
+    /// deposit addresses, followers, signals, trades, transfers, waiting
+    /// jobs and the bot's own shadow copies. Users' copies stay as their
+    /// history. False when there is no such trader.
+    async fn delete_entity(&self, id: EntityId) -> StoreResult<bool>;
 
     // ---- wallets ----
 

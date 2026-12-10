@@ -379,7 +379,23 @@ impl App {
         let command = first.split('@').next().unwrap_or(first).to_ascii_lowercase();
         let admin_only = matches!(
             command.as_str(),
-            "/link" | "/unlink" | "/label" | "/unlabel" | "/labels" | "/code" | "/users" | "/merge" | "/split" | "/confirm" | "/review" | "/copyable" | "/kill" | "/unkill" | "/watch" | "/unwatch"
+            "/link"
+                | "/unlink"
+                | "/label"
+                | "/unlabel"
+                | "/labels"
+                | "/code"
+                | "/users"
+                | "/merge"
+                | "/split"
+                | "/confirm"
+                | "/review"
+                | "/copyable"
+                | "/kill"
+                | "/unkill"
+                | "/watch"
+                | "/unwatch"
+                | "/remove"
         );
         if admin_only && !account.is_admin {
             return Card::disposable("🔒 That command is for admins.");
@@ -404,6 +420,11 @@ impl App {
             "/rename" => self.cmd_rename(account, &args).await,
             "/retire" => self.cmd_status(account, &args, EntityStatus::Retired).await,
             "/revive" => self.cmd_status(account, &args, EntityStatus::Tracking).await,
+            // A trader, for good: the card asks first and lists what goes.
+            "/remove" => match args.first().and_then(|a| entity_id_of(a)) {
+                Some(id) => self.remove_trader_page(id, None).await,
+                None => Ok(Card::text("Usage: <code>/remove ID</code> removes a trader and everything kept about it, after asking. <code>/retire ID</code> only stops watching it.")),
+            },
             "/pause" => self.store.set_paused(account.id, true).await.map(|_| Card::disposable("Paused. No cards until you send /resume.")),
             "/resume" => self.store.set_paused(account.id, false).await.map(|_| Card::disposable("Resumed.")),
             "/health" => self.cmd_health().await,

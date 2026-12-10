@@ -1013,3 +1013,42 @@ async fn a_side_wallet_selling_into_the_entitys_buy_flags_it_as_bait() {
     h.see(WALLET_2, &as_wallet("jup_sell", WALLET_2, "sigSideSell2", T0 + 1_300)).await;
     assert!(!h.inbox(FRIEND).contains("bait"));
 }
+
+#[tokio::test]
+async fn removing_a_trader_closes_its_paper_copies_and_waits_for_live_ones() {
+    use regnerus::identity::remove::Removed;
+    // On paper: a follower's copy is sold at the price now, and stays in
+    // their history; the bot's own shadow copy goes with the trader.
+    let (h, venue) = trading(&[]).await;
+    h.see(WALLET, &fixture("pump_buy")).await;
+    assert_eq!((positions(&h, FRIEND).await.len(), positions(&h, SHADOW_ACCOUNT).await.len()), (1, 1));
+    venue.price(MEME_MINT, PRICE * 2.0);
+    h.tg.clear();
+    assert!(matches!(h.app.remove_entity(1).await.unwrap(), Removed::Gone(removal) if removal.paper_open == 1 && removal.live_open == 0));
+    let mine = positions(&h, FRIEND).await;
+    assert_eq!((mine.len(), mine[0].status, mine[0].exit_reason.as_deref()), (1, PositionStatus::Closed, Some("trader_removed")));
+    assert!((mine[0].pnl_lamports() - 50_000_000).abs() < 100, "sold at twice the entry: {}", mine[0].pnl_lamports());
+    assert!(h.inbox(FRIEND).contains("The trader was removed"), "{}", h.inbox(FRIEND));
+    assert!(positions(&h, SHADOW_ACCOUNT).await.is_empty());
+    assert_eq!(h.store.signal(mine[0].signal_id).await.unwrap(), None);
+    assert!(h.say(FRIEND, "/pnl").await[0].contains("paper: 1 closed"), "what it earned on paper is still the follower's record");
+    // Its next trade is nobody's: no signal, no copy.
+    h.advance(600);
+    h.see(WALLET, &as_wallet("pump_buy", WALLET, "sigAfterRemoval", T0 + 600)).await;
+    assert_eq!(positions(&h, FRIEND).await.len(), 1);
+
+    // With real money in a copy, the trader stays until that copy is closed.
+    let (h, _venue, _wallet) = live(&[]).await;
+    h.see(WALLET, &fixture("pump_buy")).await;
+    assert!(matches!(h.app.remove_entity(1).await.unwrap(), Removed::LiveOpen(removal) if removal.live_open == 1));
+    assert!(h.store.entity(1).await.unwrap().is_some());
+    h.press(ADMIN, "rq:1", 60).await;
+    let ask = h.tg.edits().pop().unwrap().2;
+    assert!(ask.contains("1 live copy is still open") && ask.contains("Close it first"), "{ask}");
+    assert!(!h.tg.of("editMessageText").pop().unwrap()["reply_markup"].to_string().contains("rd:1"), "nothing to confirm yet");
+    let open = positions(&h, FRIEND).await[0].id;
+    h.app.close_copy(open, 1.0, "manual").await;
+    assert!(matches!(h.app.remove_entity(1).await.unwrap(), Removed::Gone(_)));
+    let mine = positions(&h, FRIEND).await;
+    assert_eq!((mine.len(), mine[0].mode, mine[0].status), (1, PositionMode::Live, PositionStatus::Closed), "a real trade stays on the record");
+}

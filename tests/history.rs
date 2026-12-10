@@ -641,3 +641,128 @@ async fn a_traders_possible_wallets_are_paged_when_there_are_many() {
     h.press(ADMIN, &format!("wc:{}:k1.2", possible[11]), 5).await;
     assert!(buttons_now(&h, 5).contains(&("« To check".to_string(), "tc:1:2".to_string())), "{:?}", buttons_now(&h, 5));
 }
+
+/// A trader's case as the store holds it: its wallets with their state, and
+/// its deposit addresses with theirs.
+type Case = (Vec<(String, WalletState)>, Vec<(String, DepositStatus)>);
+
+async fn case_of(h: &Harness, entity: EntityId) -> Case {
+    let wallets = h.store.wallets_of(entity).await.unwrap().into_iter().map(|w| (w.address, w.state)).collect();
+    let deposits = h.store.deposits_of(entity).await.unwrap().into_iter().map(|d| (d.address, d.status)).collect();
+    (wallets, deposits)
+}
+
+#[tokio::test]
+async fn a_removed_trader_leaves_nothing_behind_and_its_wallet_starts_a_new_case() {
+    use regnerus::chain::solana::stream::AddressSource;
+    let h = deep();
+    let (child, deposit, sibling) = (addr(20), addr(60), addr(61));
+    h.rpc.transfer(BYBIT, WALLET, 5 * SOL, "sigWithdrawal", T0 - 130 * DAY);
+    // A wallet it funded that paid it back...
+    h.rpc.transfer(WALLET, &child, 2 * SOL, "sigFund", T0 - 120 * DAY);
+    h.rpc.transfer(&child, WALLET, SOL / 2, "sigBack", T0 - 110 * DAY);
+    // ...and its deposit address at Bybit, which another wallet of its pays into too.
+    h.rpc.transfer(&sibling, &deposit, 3 * SOL, "sigSibling", T0 - 90 * DAY);
+    h.rpc.transfer(&deposit, BYBIT, 3 * SOL, "sigSweep1", T0 - 90 * DAY + 60);
+    h.rpc.transfer(WALLET, &deposit, SOL, "sigDeposit", T0 - 80 * DAY);
+    h.rpc.transfer(&deposit, BYBIT, SOL, "sigSweep2", T0 - 80 * DAY + 60);
+
+    h.say(ADMIN, WALLET).await;
+    h.store.upsert_account(FRIEND, "friend", false, T0).await.unwrap();
+    h.store.set_follow(FRIEND, 1, FollowMode::Cards).await.unwrap();
+    run(&h).await;
+    let first = case_of(&h, 1).await;
+    let linked = |case: &Case, wallet: &str| case.0.iter().any(|(a, state)| a == wallet && *state == WalletState::Linked);
+    assert!(linked(&first, &child) && linked(&first, &sibling), "{first:?}");
+    assert!(first.1.contains(&(deposit.clone(), DepositStatus::Qualified)), "{first:?}");
+    let read = h.app.ledger(WALLET).await.unwrap().read;
+    assert!(h.app.addresses().await.contains(&deposit));
+
+    // The button is an admin's, and so is what it does.
+    h.say(FRIEND, "/entity 1").await;
+    assert!(h.tg.last_buttons(FRIEND).iter().all(|(_, data)| !data.starts_with("rq:")), "{:?}", h.tg.last_buttons(FRIEND));
+    h.press(FRIEND, "rq:1", 50).await;
+    assert!(h.tg.toasts().pop().unwrap().contains("Only an admin"));
+    h.press(FRIEND, "rd:1", 50).await;
+    assert!(h.tg.toasts().pop().unwrap().contains("Only an admin"));
+    assert!(h.say(FRIEND, "/remove 1").await[0].contains("for admins"));
+    assert!(h.store.entity(1).await.unwrap().is_some());
+    h.say(ADMIN, "/entity 1").await;
+    assert!(h.tg.last_buttons(ADMIN).contains(&("🗑 Remove".to_string(), "rq:1".to_string())), "{:?}", h.tg.last_buttons(ADMIN));
+
+    // It asks first, and says what goes.
+    h.press(ADMIN, "rq:1", 77).await;
+    let ask = card_now(&h, 77);
+    for part in
+        ["Remove E#1", "for good?", "🔗 3 wallets, off the stream", "🏦 1 deposit address and who pays into it", "🔔 2 followers", "paste one to start the case again from nothing", "/retire 1"]
+    {
+        assert!(ask.contains(part), "missing {part:?} in:\n{ask}");
+    }
+    let buttons = buttons_now(&h, 77);
+    assert!(buttons.contains(&("🗑 Yes, remove it".to_string(), "rd:1".to_string())) && buttons.contains(&("« Back".to_string(), "e:1".to_string())), "{buttons:?}");
+    assert_eq!(case_of(&h, 1).await, first, "nothing happens until it is confirmed");
+    assert!(h.say(ADMIN, "/remove 1").await[0].contains("for good?"), "the command asks the same question");
+
+    h.press(ADMIN, "rd:1", 77).await;
+    let done = card_now(&h, 77);
+    assert!(done.contains("E#1") && done.contains("is removed") && done.contains("Gone with it: 3 wallets, 1 deposit address, 2 followers."), "{done}");
+
+    // Nothing of it is left: not a row, not a job, not a note, not a subscription.
+    assert!(h.store.entities().await.unwrap().is_empty());
+    for address in [WALLET, child.as_str(), sibling.as_str()] {
+        assert_eq!(h.store.wallet(address).await.unwrap(), None);
+        assert!(h.store.evidence_of_wallet(address).await.unwrap().is_empty());
+        assert!(h.store.transfers_of_wallet(address, 10).await.unwrap().is_empty());
+    }
+    assert_eq!(h.store.deposit(&deposit).await.unwrap(), None);
+    assert!(h.app.addresses().await.is_empty(), "{:?}", h.app.addresses().await);
+    assert!(h.store.follows_of_account(FRIEND).await.unwrap().is_empty() && h.store.follows_of_account(ADMIN).await.unwrap().is_empty());
+    assert_eq!(h.store.job_counts().await.unwrap(), (0, 0));
+    let about = [WALLET.to_string(), child.clone(), sibling.clone(), deposit.clone()];
+    for kind in [
+        "ledger",
+        "depledger",
+        "payers",
+        "pendingdep",
+        "depcursor",
+        "dormant",
+        "scanq",
+        "funder",
+        "walk",
+        "snapshot",
+        "casenote",
+        "sink",
+        "cexflow",
+        "cexfund",
+        "onetime",
+        "lost",
+        "copygate",
+        "anchor",
+        "labelask",
+    ] {
+        let left: Vec<String> = h
+            .store
+            .docs(kind, "", 1_000)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(key, value)| about.iter().any(|a| key.contains(a.as_str())) || value["entity"].as_i64() == Some(1) || key.split(':').any(|part| part == "1"))
+            .map(|(key, _)| key)
+            .collect();
+        assert!(left.is_empty(), "{kind} notes left behind: {left:?}");
+    }
+    assert!(h.say(ADMIN, "/entity 1").await[0].contains("There is no trader E#1"));
+    assert_eq!(h.work().await, 0, "and nothing is left to run");
+
+    // The same wallet, pasted again: a new case, worked from nothing to the same answer.
+    let reply = h.say(ADMIN, WALLET).await;
+    assert!(reply[0].contains("Tracking started") && reply[0].contains("E#2"), "{reply:?}");
+    let card_id = message_id_of(&h, "E#2");
+    run(&h).await;
+    assert_eq!(case_of(&h, 2).await, first, "the second reading finds what the first did");
+    assert_eq!(h.app.ledger(WALLET).await.unwrap().read, read, "its history was read again, all of it");
+    let card = card_now(&h, card_id);
+    assert!(card.contains("✅ <b>History read.</b>") && card.contains("🔗 3 wallets") && card.contains("Funded by <b>Bybit</b>"), "{card}");
+    assert!(h.store.follows_of_account(FRIEND).await.unwrap().is_empty(), "who followed the old one does not follow the new one unasked");
+    assert!(h.app.addresses().await.contains(&deposit));
+}

@@ -1,7 +1,7 @@
 //! The in-memory store: what tests run against, and what the binary falls
 //! back to (with a loud warning) when no database is configured.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -29,6 +29,17 @@ struct Inner {
     jobs: Vec<Job>,
     docs: BTreeMap<(String, String), serde_json::Value>,
     positions: Vec<Position>,
+    /// Row ids handed out so far, by table: an id is never used twice, even
+    /// after its row is deleted.
+    seq: HashMap<&'static str, i64>,
+}
+
+impl Inner {
+    fn next_id(&mut self, table: &'static str) -> i64 {
+        let id = self.seq.entry(table).or_insert(0);
+        *id += 1;
+        *id
+    }
 }
 
 #[derive(Default)]
@@ -115,6 +126,26 @@ impl Store for MemoryStore {
         Ok(self.inner.lock().entities.get_mut(&id).map(|e| e.status = status).is_some())
     }
 
+    async fn delete_entity(&self, id: EntityId) -> StoreResult<bool> {
+        let mut inner = self.inner.lock();
+        if inner.entities.remove(&id).is_none() {
+            return Ok(false);
+        }
+        let wallets: HashSet<String> = inner.wallets.values().filter(|w| w.entity_id == Some(id)).map(|w| w.address.clone()).collect();
+        let signals: HashSet<i64> = inner.signals.iter().filter(|s| s.entity_id == id).map(|s| s.id).collect();
+        inner.wallets.retain(|_, w| w.entity_id != Some(id));
+        inner.evidence.retain(|e| e.entity_id != id);
+        inner.follows.retain(|(_, entity), _| *entity != id);
+        inner.trades.retain(|t| t.entity_id != Some(id) && !wallets.contains(&t.wallet));
+        inner.transfers.retain(|t| !wallets.contains(&t.wallet));
+        inner.signals.retain(|s| s.entity_id != id);
+        inner.signal_messages.retain(|(signal, _), _| !signals.contains(signal));
+        inner.deposits.retain(|_, d| d.entity_id != id);
+        inner.jobs.retain(|j| j.entity_id != Some(id));
+        inner.positions.retain(|p| p.entity_id != id || p.mode != PositionMode::Shadow);
+        Ok(true)
+    }
+
     async fn put_wallet(&self, wallet: &Wallet) -> StoreResult<()> {
         let mut inner = self.inner.lock();
         match inner.wallets.get_mut(&wallet.address) {
@@ -163,7 +194,7 @@ impl Store for MemoryStore {
 
     async fn add_evidence(&self, evidence: &NewEvidence) -> StoreResult<i64> {
         let mut inner = self.inner.lock();
-        let id = inner.evidence.len() as i64 + 1;
+        let id = inner.next_id("evidence");
         inner.evidence.push(Evidence {
             id,
             wallet: evidence.wallet.clone(),
@@ -270,7 +301,7 @@ impl Store for MemoryStore {
     async fn create_signal(&self, signal: &Signal) -> StoreResult<Signal> {
         let mut inner = self.inner.lock();
         let mut stored = signal.clone();
-        stored.id = inner.signals.len() as i64 + 1;
+        stored.id = inner.next_id("signals");
         inner.signals.push(stored.clone());
         Ok(stored)
     }
@@ -403,7 +434,7 @@ impl Store for MemoryStore {
         if inner.jobs.iter().any(|j| j.kind == job.kind && j.subject == job.subject && matches!(j.status, JobStatus::Queued | JobStatus::Running)) {
             return Ok(None);
         }
-        let id = inner.jobs.len() as i64 + 1;
+        let id = inner.next_id("jobs");
         inner.jobs.push(Job {
             id,
             kind: job.kind.clone(),
@@ -476,7 +507,7 @@ impl Store for MemoryStore {
         if inner.positions.iter().any(|p| p.account == position.account && p.signal_id == position.signal_id && p.mode == position.mode) {
             return Ok(None);
         }
-        let id = inner.positions.len() as i64 + 1;
+        let id = inner.next_id("positions");
         inner.positions.push(Position { id, ..position.clone() });
         Ok(Some(id))
     }

@@ -332,6 +332,29 @@ impl Store for PgStore {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn delete_entity(&self, id: EntityId) -> StoreResult<bool> {
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        // Wallets go before the entity they point at, and the rows found
+        // through a wallet's address before the wallets.
+        for sql in [
+            "delete from signal_messages where signal_id in (select id from signals where entity_id = $1)",
+            "delete from signals where entity_id = $1",
+            "delete from transfers where wallet in (select address from wallets where entity_id = $1)",
+            "delete from trades where entity_id = $1 or wallet in (select address from wallets where entity_id = $1)",
+            "delete from evidence where entity_id = $1",
+            "delete from follows where entity_id = $1",
+            "delete from deposit_addrs where entity_id = $1",
+            "delete from trail_jobs where entity_id = $1",
+            "delete from positions where entity_id = $1 and mode = 'shadow'",
+            "delete from wallets where entity_id = $1",
+        ] {
+            sqlx::query(sql).bind(id).execute(&mut *tx).await.map_err(db)?;
+        }
+        let done = sqlx::query("delete from entities where id = $1").bind(id).execute(&mut *tx).await.map_err(db)?;
+        tx.commit().await.map_err(db)?;
+        Ok(done.rows_affected() == 1)
+    }
+
     async fn put_wallet(&self, wallet: &Wallet) -> StoreResult<()> {
         sqlx::query(
             "insert into wallets (address, entity_id, state, score, linked_by, first_seen) values ($1, $2, $3, $4, $5, $6)

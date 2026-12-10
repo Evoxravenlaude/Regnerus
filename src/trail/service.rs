@@ -25,6 +25,10 @@ use crate::obs::budget::Lane;
 pub const SERVICE_PAGE: usize = 1_000;
 /// How long an answer is kept.
 pub const SERVICE_CACHE_S: i64 = 7 * 86_400;
+/// The rules an answer was given under. An answer kept from older rules is
+/// asked again: the one a changed rule would now give differently is
+/// exactly the one that must not be trusted.
+pub const SERVICE_RULES: i64 = 2;
 /// More distinct transfer counterparties than this in the sample is a service.
 const BROAD: usize = 20;
 const SAMPLE_SIGNATURES: usize = 40;
@@ -41,6 +45,7 @@ impl App {
         if let Ok(Some(doc)) = self.store.doc("service", address).await
             && let (Some(service), Some(at)) = (doc.get("service").and_then(Value::as_bool), doc.get("at").and_then(Value::as_i64))
             && now - at < SERVICE_CACHE_S
+            && doc.get("rules").and_then(Value::as_i64) == Some(SERVICE_RULES)
         {
             return Some(service);
         }
@@ -60,7 +65,7 @@ impl App {
         } else {
             false
         };
-        let _ = self.store.put_doc("service", address, &json!({ "service": service, "at": now }), now).await;
+        let _ = self.store.put_doc("service", address, &json!({ "service": service, "at": now, "rules": SERVICE_RULES }), now).await;
         Some(service)
     }
 }

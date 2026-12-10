@@ -152,6 +152,10 @@ async fn a_busy_trading_bot_with_few_transfers_is_still_a_person() {
     assert_eq!((wallet.state, wallet.score), (WalletState::Candidate, 45));
     assert_eq!(kinds_of(&h.store.evidence_of_wallet(&bot).await.unwrap()), vec![(kind::FUNDED_LINKED, 45)]);
     assert_eq!(h.store.doc("service", &bot).await.unwrap().unwrap()["service"], json!(false));
+    // An answer kept from before the rules changed is not trusted: it is asked again.
+    h.store.put_doc("service", &bot, &json!({ "service": true, "at": h.app.now() }), h.app.now()).await.unwrap();
+    assert_eq!(h.app.service_check(&bot).await, Some(false));
+    assert_eq!(h.store.doc("service", &bot).await.unwrap().unwrap()["rules"], json!(regnerus::trail::service::SERVICE_RULES));
 }
 
 #[tokio::test]

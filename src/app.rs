@@ -53,6 +53,13 @@ impl Recent {
             self.order.retain(|k| k != key);
         }
     }
+
+    /// Forgets every `signature:wallet` pair of one wallet.
+    pub(crate) fn forget_wallet(&mut self, wallet: &str) {
+        let tail = format!(":{wallet}");
+        self.set.retain(|k| !k.ends_with(&tail));
+        self.order.retain(|k| !k.ends_with(&tail));
+    }
 }
 
 /// Alerts held for a case card: each alert's line, and the alert itself in
@@ -139,6 +146,9 @@ pub struct App {
     /// Alerts held while a pasted wallet's scan runs, by (user, trader): the
     /// scan's card lists them instead of a message each. See `hold_for_case`.
     pub(crate) quiet: Mutex<HashMap<(i64, i64), Held>>,
+    /// Held while a forensics job runs, and while a trader is removed: the
+    /// two never overlap. See `identity::remove`.
+    pub(crate) job_gate: tokio::sync::Mutex<()>,
 }
 
 impl App {
@@ -181,6 +191,7 @@ impl App {
             pending_anchor: Mutex::new(HashMap::new()),
             batch_seq: std::sync::atomic::AtomicU64::new(0),
             quiet: Mutex::new(HashMap::new()),
+            job_gate: tokio::sync::Mutex::new(()),
         })
     }
 

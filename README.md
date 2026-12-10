@@ -106,6 +106,7 @@ On Railway: push the repository and set the variables from `.env.example`. `rail
 | Admin: `/link`, `/unlink`, `/confirm`, `/merge FROM INTO`, `/split ADDRESS`, `/review ADDRESS` | Corrections to who is who |
 | Admin: `/label`, `/unlabel`, `/labels`, `/copyable ID on`, `off` or `auto`, `/weights apply` | Labels, the copyable flag, measured points |
 | Admin: `/unwatch ADDRESS`, `/unwatch ADDRESS remove`, `/watch ADDRESS` | A watched deposit address (👁): **stop watching** takes it off the stream, so new payers are no longer linked, and keeps everything it proved. **Remove** takes it off the trader for good: it leaves the trader's pages, the links it proved are taken back and each wallet is judged again without them, and nothing picks the address up again. `/watch` switches either back on and reads who paid in meanwhile. The same three are buttons on the deposit address's page (Remove asks first and says how many wallets it would unlink). `/unwatch` on an address that was funded and never used drops it from the dormant watch |
+| Admin: `/remove ID` | **Removes a trader for good**, after a card that lists what goes: its wallets (linked and possible), deposit addresses, followers and their copy settings for it, trades, signals, proofs, its money history and every note and cache kept about it. Paper copies still open are closed at the price now; copies already closed stay in their owners' history; while a live copy is open the trader stays, since nothing would follow its sells. Its wallets are unknown to the bot afterwards, so pasting one starts the case again from nothing. `/retire ID` is the mild form: it only stops the watch and keeps the case. Also 🗑 Remove on the trader's page |
 | Admin: `/kill`, `/unkill`, `/code uses`, `/users` | Stop all new copies; access |
 
 ### Screens and delivery
@@ -159,7 +160,7 @@ src/
   store/                 the Store trait, Postgres, and the in-memory store
   obs/                   the RPC budget (three lanes) and health
 migrations/              SQL, applied in order under an advisory lock
-tests/                   240 tests, a preview that prints every forensics screen, and a lab that runs the forensics on a real wallet
+tests/                   242 tests, a preview that prints every forensics screen, and a lab that runs the forensics on a real wallet
 ```
 
 The chain, the store, Telegram, the swap venue, the key provider and the reviewer each sit behind a trait, so everything above them is tested whole against fakes.

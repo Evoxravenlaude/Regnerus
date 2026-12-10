@@ -3,6 +3,7 @@
 //! its live rows, and a change of state is announced to the followers.
 
 pub mod behaviour;
+pub mod remove;
 pub mod score;
 
 use std::sync::Arc;
@@ -115,6 +116,10 @@ impl App {
         unique: Unique,
     ) -> StoreResult<Option<Change>> {
         if self.labels.get(wallet).is_some() {
+            return Ok(None);
+        }
+        // A trader removed since this was found takes nothing more.
+        if self.store.entity(entity).await?.is_none() {
             return Ok(None);
         }
         // Funding evidence is about people. A service (an exchange hot wallet,

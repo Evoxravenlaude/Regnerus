@@ -20,6 +20,7 @@ use crate::app::App;
 use crate::bot::cards::addr_link;
 use crate::bot::case::*;
 use crate::bot::telegram::{Card, edit};
+use crate::identity::remove::Removed;
 use crate::model::*;
 use crate::obs::budget::Lane;
 use crate::store::StoreResult;
@@ -391,6 +392,7 @@ impl App {
             unused: self.unused_of(id).await?.len(),
             last_trade: self.store.trades_of_entity(id, 1).await?.into_iter().next(),
             brain: self.brain().is_some(),
+            is_admin: account.is_admin,
             banner,
             from: from.map(str::to_string),
             now: self.now(),
@@ -646,6 +648,30 @@ impl App {
             address,
         };
         Ok(deposit_card(&view))
+    }
+
+    /// The question before a trader is removed: what goes with it.
+    pub(crate) async fn remove_trader_page(&self, id: EntityId, from: Option<&str>) -> StoreResult<Card> {
+        Ok(match self.removal_of(id).await? {
+            Some(removal) => remove_trader_card(&removal, from),
+            None => Card::text(format!("There is no trader E#{id}.")),
+        })
+    }
+
+    /// Removes a trader in the background and rewrites the card it was
+    /// confirmed on with what went.
+    pub(crate) fn remove_trader(self: &Arc<Self>, id: EntityId, chat: i64, message_id: i64) {
+        let app = self.clone();
+        tokio::spawn(async move {
+            let card = match app.remove_entity(id).await {
+                Ok(Removed::Gone(removal)) => removed_trader_card(&removal),
+                // A live copy opened since the question was asked.
+                Ok(Removed::LiveOpen(removal)) => remove_trader_card(&removal, None),
+                Ok(Removed::Missing) => Card::text(format!("There is no trader E#{id}.")),
+                Err(error) => Card::text(format!("⚠️ E#{id} could not be removed: {}", esc(&error.to_string()))),
+            };
+            edit(app.tg.as_ref(), chat, message_id, &card).await;
+        });
     }
 
     /// Reads a deposit address again (about 26 calls): who pays in now, and
@@ -955,6 +981,30 @@ impl App {
                         (said, card, true)
                     }
                     Err(error) => (format!("Something went wrong: {error}"), None, false),
+                }
+            }
+            // 🗑 Remove on a trader asks first: nothing of it is kept.
+            ["rq", id, rest @ ..] => {
+                if !account.is_admin {
+                    return Some(("🔒 Only an admin can remove a trader.".to_string(), None, false));
+                }
+                match id_of(id) {
+                    Some(id) => shown(self.remove_trader_page(id, rest.first().copied()).await),
+                    None => ("Unknown trader.".to_string(), None, false),
+                }
+            }
+            // 🗑 Yes, remove it: in the background, since it waits for a job
+            // that is running. The card says so, then says what went.
+            ["rd", id] => {
+                if !account.is_admin {
+                    return Some(("🔒 Only an admin can remove a trader.".to_string(), None, false));
+                }
+                match (id_of(id), chat, message_id) {
+                    (Some(id), Some(chat), Some(message_id)) => {
+                        self.remove_trader(id, chat, message_id);
+                        ("Removing it now.".to_string(), Some(Card::text(format!("⏳ Removing E#{id}. This card says when it is gone."))), true)
+                    }
+                    _ => ("Unknown trader.".to_string(), None, false),
                 }
             }
             ["dr", address] if is_solana_address(address) => match (chat, message_id) {

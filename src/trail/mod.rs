@@ -161,6 +161,8 @@ impl App {
 
     /// Runs the oldest due job. False when nothing was due.
     pub async fn run_next_job(self: &Arc<Self>) -> bool {
+        // A trader is never removed under a running job. See `identity::remove`.
+        let _running = self.job_gate.lock().await;
         let job = match self.store.claim_job(self.now()).await {
             Ok(Some(job)) => job,
             Ok(None) => return false,

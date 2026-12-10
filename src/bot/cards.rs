@@ -635,6 +635,7 @@ pub fn help_card(is_admin: bool) -> Card {
         lines.push("<code>/label ADDRESS class name</code> · <code>/unlabel ADDRESS</code> · <code>/labels</code>".to_string());
         lines.push(hint(&format!("classes: {}", LabelClass::all().iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", "))));
         lines.push("<code>/unwatch ADDRESS</code> stop watching a deposit address · <code>/unwatch ADDRESS remove</code> take it off the trader · <code>/watch ADDRESS</code>".to_string());
+        lines.push("<code>/remove ID</code> remove a trader and everything kept about it, to track its wallet again from nothing".to_string());
         lines.push("<code>/copyable ID on</code>, <code>off</code> or <code>auto</code> · <code>/weights apply</code>".to_string());
         lines.push("<code>/kill</code> · <code>/unkill</code> stop and restart all new copies".to_string());
         lines.push("<code>/code uses</code> make an invite code · <code>/users</code>".to_string());
@@ -1191,6 +1192,7 @@ fn reason_text(reason: &str) -> &'static str {
         "stop_loss" => "🛑 Stop loss",
         "max_hold" => "⏰ Max hold",
         "source_exit" => "🚪 The entity sold",
+        "trader_removed" => "🗑 The trader was removed",
         "breakeven" => "⚖️ Break-even: the share held while down",
         "manual" => "✂️ Closed by you",
         _ => "✂️ Closed",
