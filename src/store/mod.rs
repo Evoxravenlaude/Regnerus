@@ -151,6 +151,9 @@ pub trait Store: Send + Sync {
     async fn retry_job(&self, id: i64, run_after: i64, payload: &serde_json::Value) -> StoreResult<()>;
     /// `(queued, running)`.
     async fn job_counts(&self) -> StoreResult<(i64, i64)>;
+    /// Jobs of these kinds about one entity that are running, or queued and
+    /// due by `due_by`: work still to come, not a watch set for next week.
+    async fn pending_jobs(&self, entity: EntityId, kinds: &[&str], due_by: i64) -> StoreResult<i64>;
 
     // ---- documents: small keyed JSON records (caches, settings, reviews) ----
 

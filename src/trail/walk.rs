@@ -41,7 +41,8 @@ const HUB_COUNTERPARTIES: usize = 20;
 const BORN_PER_WALK: usize = 20;
 
 /// SOL and dollars (USDC and USDT, both 6 decimals) moved, kept apart.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Amount {
     pub lamports: u64,
     pub usd_raw: u64,
@@ -49,7 +50,7 @@ pub struct Amount {
 
 impl Amount {
     /// Counts a transfer. False for a token that is neither SOL nor dollars.
-    fn add(&mut self, mint: Option<&str>, raw: u64) -> bool {
+    pub(crate) fn add(&mut self, mint: Option<&str>, raw: u64) -> bool {
         match mint {
             None => self.lamports += raw,
             Some(USDC_MINT | USDT_MINT) => self.usd_raw += raw,
@@ -320,6 +321,10 @@ impl App {
             let deposit = DepositAddr { address: found.address.clone(), entity_id: entity, exchange: found.exchange.clone(), status, senders: found.senders.len() as i32, first_seen: self.now() };
             self.store.put_deposit(&deposit).await?;
             tagged += 1;
+            if status == DepositStatus::Qualified {
+                // The sample holds its latest payments: everyone who ever paid in is read next.
+                self.enqueue("payers", &found.address, Some(entity), json!({}), 0).await;
+            }
             if let Some(service) = found.unnamed.as_deref().filter(|_| found.personal) {
                 self.hold_unnamed(&deposit, service, direct, &found.senders, target).await?;
                 continue;
@@ -415,6 +420,17 @@ impl App {
                 return Err(error);
             }
         };
+        // The scan looked at the last month. Now the wallet's whole history
+        // is read, for the wallets and exchanges further back; what that
+        // finds lands on the same card, so it goes on being held for it.
+        let mut deep = false;
+        if scan && let (Some(entity), Some(chat)) = (entity, chat) {
+            deep = self.queue_history(target, entity, json!({ "chat": chat, "anchor": anchor }), 0).await;
+            if deep && anchor.is_some() {
+                self.quiet.lock().insert((chat, entity), held.clone());
+            }
+        }
+        let _ = (tagged, proposed, deep);
         match (chat, anchor) {
             // A scan started by pasting a wallet: the card the paste got
             // shows the result, in place, instead of a second message.

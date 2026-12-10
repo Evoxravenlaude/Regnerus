@@ -226,6 +226,13 @@ impl App {
             let summary = format!("🔗 {} linked: {how}", cards::addr_link(address));
             self.alert_followers(entity_id, &summary, |account| case::linked_alert(&entity, &change.after, &live, &change.verdict, account.is_admin)).await;
             self.start_watching(address);
+            // One of the trader's wallets now: who funded it, and (when the
+            // deep reading is on) everyone it ever paid or was paid by, so
+            // the family grows a generation at a time.
+            self.enqueue("trace_back", address, Some(entity_id), json!({ "hops": 2 }), 0).await;
+            if self.settings.scan_on_track {
+                self.queue_history(address, entity_id, json!({}), 0).await;
+            }
             log::info!("{address} linked to {} by {:?}", entity.tag(), change.after.linked_by);
         } else if change.before.as_ref().is_some_and(|w| matches!(w.state, WalletState::Linked | WalletState::Candidate)) && !matches!(change.after.state, WalletState::Linked | WalletState::Candidate)
         {

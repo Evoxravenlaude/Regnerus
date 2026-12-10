@@ -2,10 +2,17 @@
 //! exchange hot wallet? A service is never anyone's wallet, so no funding
 //! evidence is written for one.
 //!
-//! Two looks, the second only when the first says busy. Density: a full
-//! page of signatures inside a few hours. Breadth: many distinct transfer
-//! counterparties in a sample. A trading bot is busy but narrow (its
-//! swaps are not transfers), so it stays a person.
+//! Two looks, the second only when the first says busy. Busy: a full page
+//! of signatures, a thousand or more. Breadth: many distinct transfer
+//! counterparties in a sample of the latest. A trading bot is busy but
+//! narrow (its swaps are not transfers), so it stays a person.
+//!
+//! The first look used to ask for the full page inside two days. Traced
+//! by hand in December 2026, two services that collect from one-time
+//! payment addresses did a thousand transactions over a longer stretch
+//! than that and passed as people, so the page being full is now enough
+//! to take the second look. It costs 26 calls more, once a week, for a
+//! wallet with a long history.
 
 use std::collections::BTreeSet;
 
@@ -16,10 +23,6 @@ use crate::obs::budget::Lane;
 
 /// Signatures listed for the density look.
 pub const SERVICE_PAGE: usize = 1_000;
-/// A full page inside this span is busy. Two days, not hours: a smaller
-/// exchange's withdrawal wallet does about a thousand a day (measured on
-/// one in December 2026), and breadth still tells a trading bot from it.
-pub const SERVICE_SPAN_S: i64 = 48 * 3_600;
 /// How long an answer is kept.
 pub const SERVICE_CACHE_S: i64 = 7 * 86_400;
 /// More distinct transfer counterparties than this in the sample is a service.
@@ -44,8 +47,7 @@ impl App {
         let rows = self.rpc.get_signatures(address, None, SERVICE_PAGE, Lane::Forensics).await.ok()?;
         // The same listing says how old the wallet is: kept for the screens.
         self.note_born(address, &rows, SERVICE_PAGE).await;
-        let times: Vec<i64> = rows.iter().filter_map(|r| r.block_time).collect();
-        let busy = rows.len() >= SERVICE_PAGE && times.iter().max().zip(times.iter().min()).is_some_and(|(newest, oldest)| newest - oldest <= SERVICE_SPAN_S);
+        let busy = rows.len() >= SERVICE_PAGE;
         let service = if busy {
             let sample = self.sample_wallet(address, SAMPLE_SIGNATURES, SAMPLE_TXS, None, Lane::Forensics).await.ok()?;
             let counterparties: BTreeSet<&str> = sample.flows.iter().map(|f| f.counterparty.as_str()).collect();

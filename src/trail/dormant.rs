@@ -22,6 +22,8 @@ use crate::obs::budget::Lane;
 /// then six hours, a day, two, four, a week, two weeks and a month later.
 /// Eight listings over about two months.
 pub const SCHEDULE_S: [i64; 8] = [3_600, 6 * 3_600, 86_400, 2 * 86_400, 4 * 86_400, 7 * 86_400, 14 * 86_400, 30 * 86_400];
+/// How long the watch lasts, first look to last.
+pub const WATCH_S: i64 = 3_600 + 6 * 3_600 + 86_400 + 2 * 86_400 + 4 * 86_400 + 7 * 86_400 + 14 * 86_400 + 30 * 86_400;
 /// Signatures listed per look: enough to see that something new happened.
 const LISTING: usize = 10;
 /// `docs` kind of an address being watched, keyed by the address: what the

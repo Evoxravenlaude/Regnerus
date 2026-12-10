@@ -189,7 +189,7 @@ async fn a_wallet_first_funded_with_usdc_by_a_linked_wallet_becomes_a_candidate(
     h.app.enqueue("trace_back", &withdrawn, Some(1), json!({ "hops": 2 }), 0).await;
     h.work().await;
     assert_eq!(h.store.wallet(&withdrawn).await.unwrap(), None);
-    assert_eq!(h.store.doc("cexfund", &format!("Binance:{withdrawn}")).await.unwrap(), None);
+    assert_eq!(h.store.doc("cexfund", &format!("binance:{withdrawn}")).await.unwrap(), None);
 }
 
 #[tokio::test]
@@ -285,7 +285,7 @@ async fn paying_into_the_same_deposit_address_is_proof_and_the_address_becomes_a
     h.work().await;
 
     let tagged = h.store.deposit(&deposit).await.unwrap().unwrap();
-    assert_eq!((tagged.entity_id, tagged.exchange.as_str(), tagged.status, tagged.senders), (1, "Binance", DepositStatus::Qualified, 2));
+    assert_eq!((tagged.entity_id, tagged.exchange.as_str(), tagged.status, tagged.senders), (1, "binance", DepositStatus::Qualified, 2));
     // The wallet that already paid in is the entity's: linked outright, and announced.
     let wallet = h.store.wallet(&sibling).await.unwrap().unwrap();
     assert_eq!((wallet.state, wallet.linked_by, wallet.entity_id), (WalletState::Linked, Some(LinkedBy::Proof), Some(1)));
@@ -344,7 +344,7 @@ async fn paying_into_the_same_deposit_address_is_proof_and_the_address_becomes_a
     // The entity's own later deposits to it are recorded for hop matching, not re-inspected.
     h.rpc.transfer(WALLET, &deposit, 4 * SOL, "sigDepositAgain", T0 + 9_500);
     h.app.process_signature(WALLET, "sigDepositAgain", true, false).await;
-    assert_eq!(h.store.docs("cexflow", "Binance:1:", 10).await.unwrap().len(), 2);
+    assert_eq!(h.store.docs("cexflow", "binance:1:", 10).await.unwrap().len(), 2);
     assert_eq!(h.store.job_counts().await.unwrap().0, 0);
 }
 
@@ -490,7 +490,7 @@ async fn an_untouched_deposit_address_is_proven_when_its_exchange_finally_sweeps
         h.work().await;
     }
     let tagged = h.store.deposit(&deposit).await.unwrap().unwrap();
-    assert_eq!((tagged.status, tagged.exchange.as_str(), tagged.entity_id), (DepositStatus::Qualified, "Bybit", 1));
+    assert_eq!((tagged.status, tagged.exchange.as_str(), tagged.entity_id), (DepositStatus::Qualified, "bybit", 1));
     assert_eq!(h.store.wallet(&sibling).await.unwrap().unwrap().linked_by, Some(LinkedBy::Proof));
     assert_eq!(h.store.wallet(&deposit).await.unwrap(), None);
 }
@@ -531,7 +531,7 @@ async fn an_exchange_withdrawal_that_matches_a_deposit_is_a_hop() {
     with_deposit(&h, &deposit, deposited).await;
     h.advance(120);
     h.work().await;
-    assert_eq!(h.store.docs("cexflow", "Binance:1:", 10).await.unwrap().len(), 1);
+    assert_eq!(h.store.docs("cexflow", "binance:1:", 10).await.unwrap().len(), 1);
     h.tg.clear();
 
     // Twenty minutes after the deposit, the exchange funds a wallet with no history.
@@ -560,7 +560,7 @@ async fn an_exchange_withdrawal_that_matches_a_deposit_is_a_hop() {
     h.app.enqueue("trace_back", &late, None, json!({ "hops": 2 }), 0).await;
     h.work().await;
     assert_eq!(h.store.wallet(&late).await.unwrap(), None);
-    assert!(h.store.doc("cexfund", &format!("Binance:{late}")).await.unwrap().is_some(), "but it is remembered as exchange-funded");
+    assert!(h.store.doc("cexfund", &format!("binance:{late}")).await.unwrap().is_some(), "but it is remembered as exchange-funded");
 }
 
 #[tokio::test]

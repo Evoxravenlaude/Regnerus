@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use super::payers::{payers_of, sweep_address};
-use super::{JobEnd, JobResult, Sweep, UNNAMED};
+use super::{JobEnd, JobResult, PAID_ONCE, Sweep, UNNAMED};
 use crate::app::App;
 use crate::chain::solana::tx::{ParsedTx, USDC_MINT, USDT_MINT, WSOL_MINT, extract_transfers};
 use crate::identity::Unique;
@@ -75,6 +75,13 @@ impl App {
         if self.labels.get(sender).is_some() {
             return Ok(());
         }
+        // An exchange tops its deposit addresses up with gas from a wallet of
+        // its own. That wallet pays into everyone's address: a service, and
+        // proof of nothing.
+        if !self.store.wallet(sender).await?.is_some_and(|w| w.state == WalletState::Linked) && self.service_check(sender).await == Some(true) {
+            log::info!("{sender} pays into {} but is a service: no proof", deposit.address);
+            return Ok(());
+        }
         let details = json!({ "deposit": deposit.address, "exchange": deposit.exchange });
         let change = self.add_evidence(sender, deposit.entity_id, kind::DEPOSIT_PROOF, Some(100), vec![signature.to_string()], details, Unique::Key(deposit.address.clone())).await?;
         if change.is_some() {
@@ -114,8 +121,17 @@ impl App {
         let amount = App::payload_u64(job, "amount");
         let signature = App::payload_str(job, "signature").to_string();
         let at = job.payload.get("at").and_then(Value::as_i64).unwrap_or_else(|| self.now());
-        if self.labels.get(dest).is_some() || self.store.deposit(dest).await?.is_some() {
+        // Queued from a wallet's whole history, not from a transfer seen live.
+        let deep = job.payload.get("deep").and_then(Value::as_bool).unwrap_or(false);
+        if self.labels.get(dest).is_some() {
             return Ok(JobEnd::Done);
+        }
+        if let Some(known) = self.store.deposit(dest).await? {
+            // Settled already. One exception: an address set aside because
+            // the trader had paid it a single time, and is paying again now.
+            if !(known.exchange == PAID_ONCE && !deep) {
+                return Ok(JobEnd::Done);
+            }
         }
         // A small send is only worth reading when it was the first money the
         // address ever got. One short listing says so; nothing else is read.
@@ -153,6 +169,19 @@ impl App {
             let exchange = match &sweep {
                 Sweep::Named(exchange) => exchange.clone(),
                 Sweep::Unnamed(service) => {
+                    // How often the trader's wallets paid it, over the
+                    // histories read; a payment seen live is one more.
+                    let times = if linked { self.times_paid(entity, dest).await.map(|n| n + u32::from(!deep)) } else { None };
+                    let once = times.map_or(senders.len() <= 1, |n| n <= 1);
+                    let mut paid = super::walk::Amount::default();
+                    paid.add(mint.as_deref(), amount);
+                    let relay = super::history::Relay { address: dest.to_string(), to: service.clone(), amount: paid, at: Some(at) };
+                    // A service known to hand this trader a new address per
+                    // payment: one more of those, not a deposit address.
+                    if linked && once && self.is_one_time_service(entity, service).await {
+                        self.add_one_time(entity, service, &[relay]).await?;
+                        return Ok(JobEnd::Done);
+                    }
                     // Paid in by a linked wallet, but swept to a service with
                     // no name: held until an admin names the service.
                     if linked {
@@ -162,6 +191,11 @@ impl App {
                         if personal {
                             let senders: Vec<String> = senders.iter().cloned().collect();
                             self.hold_unnamed(&deposit, service, true, &senders, &from).await?;
+                            // Its own address at an exchange is paid again and
+                            // again. Several here, paid a single time each, are
+                            // the service's or other people's.
+                            let live = (!deep && once).then_some(relay);
+                            self.set_aside_paid_once(entity, service, live).await?;
                         }
                     }
                     return Ok(JobEnd::Done);
@@ -190,9 +224,12 @@ impl App {
                         self.deposit_proof(sender, &deposit, &paid).await?;
                     }
                 }
-                if mint.is_none() {
+                if mint.is_none() && !deep {
                     self.record_cex_deposit(entity, &exchange, &from, amount, at, &signature).await?;
                 }
+                // The sample holds its latest payments only: everyone who
+                // ever paid in is read next.
+                self.enqueue("payers", dest, Some(entity), json!({}), 0).await;
             }
             return Ok(JobEnd::Done);
         }
@@ -200,8 +237,12 @@ impl App {
             // Nothing has left it: a wallet not used yet, or a deposit address
             // its exchange has not swept (many sweep only when a trade or a
             // withdrawal needs the funds). Nothing is concluded; it is watched
-            // cheaply until it moves, and the movement decides.
-            if linked {
+            // cheaply until it moves, and the movement decides. A payment
+            // found in an old history that has sat for longer than the whole
+            // watch lasts is not waited on: it would have moved by now.
+            let since = job.payload.get("last").and_then(Value::as_i64).unwrap_or(at);
+            let sat_out = deep && self.now() - since > super::dormant::WATCH_S;
+            if linked && !sat_out {
                 self.watch_dormant(dest, entity, later, sample.signatures).await;
             }
             return Ok(JobEnd::Done);
@@ -228,7 +269,15 @@ impl App {
                 let fresh = sample.complete && first_in.is_some_and(|f| f.counterparty == from);
                 if fresh {
                     self.add_evidence(dest, entity, kind::DIRECT_FUNDING, None, vec![signature.clone()], json!({ "funder": from, "lamports": amount, "mint": mint }), Unique::Key(signature)).await?;
+                } else if deep {
+                    // An established wallet the trader paid at some point in
+                    // its history. Who first funded it says whether it is the
+                    // trader's own: that is looked up, and nothing is read
+                    // into who else happens to pay it.
+                    self.enqueue("trace_back", dest, Some(entity), json!({ "hops": 0 }), 0).await;
                 } else if mint.is_none() && senders.len() <= self.settings.deposit_max_senders {
+                    // Its first funds may still have come from the trader, long ago.
+                    self.enqueue("trace_back", dest, Some(entity), json!({ "hops": 0 }), 0).await;
                     // An established plain wallet that few others pay: a shared exit sink.
                     self.store.put_doc("sink", dest, &json!({ "entity": entity, "from": from }), self.now()).await?;
                     for sender in senders.iter().filter(|s| **s != from) {

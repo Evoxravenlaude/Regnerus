@@ -94,7 +94,7 @@ async fn the_model_runs_the_tools_it_asks_for_and_answers() {
     assert!(first[0]["role"] == "system" && first[0]["content"].as_str().unwrap().contains("The deposit address is the anchor"));
     assert!(first[0]["content"].as_str().unwrap().contains("The user is an admin"));
     assert_eq!(first.last().unwrap()["content"], "who owns this wallet?");
-    assert_eq!(tools, 10, "behaviour joined the nine");
+    assert_eq!(tools, 11, "money joined the ten");
     // The second call carries the tool's result, matched to its call.
     let tool = brain.request(1).into_iter().find(|m| m["role"] == "tool").unwrap();
     assert_eq!(tool["tool_call_id"], "c-wallet");
@@ -259,6 +259,54 @@ async fn the_deposit_test_lists_every_payer_with_what_it_paid_and_behaviour_name
 
     let behaviour = &brain.tool_results(2)[1];
     assert_eq!((behaviour["buys"].clone(), behaviour["venues_and_apps"][0]["name"].clone(), behaviour["venues_and_apps"][1]["name"].clone()), (json!(1), json!("FOMO"), json!("PumpSwap")));
+}
+
+#[tokio::test]
+async fn the_money_tool_gives_the_whole_history_sorted_into_what_each_address_is() {
+    const BYBIT: &str = "AC5RDfQFmDS1deWZos921JfqscXdByf8BKHs5ACWjtW2";
+    const DAY: i64 = 86_400;
+    let h = harness_with(&[("SCAN_ON_TRACK", "on")]);
+    let (child, shop) = (addr(20), addr(22));
+    // All of it months old: outside anything a scan or the flows tool reads.
+    h.rpc.transfer(BYBIT, WALLET, 5 * SOL, "sigWithdrawal", T0 - 130 * DAY);
+    h.rpc.transfer(WALLET, &child, 2 * SOL, "sigFund", T0 - 120 * DAY);
+    h.rpc.transfer(&child, WALLET, SOL / 2, "sigBack", T0 - 110 * DAY);
+    h.rpc.usdc(WALLET, &shop, 25_000_000, "sigPaid", T0 - 90 * DAY);
+    h.say(ADMIN, WALLET).await;
+
+    // Asked before the reading has run: it says so, and invents nothing.
+    let brain = FakeChat::saying(vec![call("money", json!({ "id": 1 })), call("money", json!({ "id": 9 })), say("not yet")]);
+    h.app.set_brain(brain.clone());
+    h.app.ask_brain(&account(&h, ADMIN).await, "where did its money go?").await;
+    let early = &brain.tool_results(1)[0];
+    assert_eq!((early["history_read"].clone(), early["still_reading"].clone()), (json!(false), json!(true)), "{early}");
+    assert!(brain.tool_results(2)[1]["error"].as_str().unwrap().contains("no entity E#9"));
+
+    for _ in 0..8 {
+        h.advance(60);
+        h.work().await;
+    }
+    let brain = FakeChat::saying(vec![call("money", json!({ "id": 1 })), say("done")]);
+    h.app.set_brain(brain.clone());
+    assert_eq!(h.app.ask_brain(&account(&h, ADMIN).await, "where did its money go?").await, "done");
+    let money = &brain.tool_results(1)[0];
+    assert_eq!(
+        (money["history_read"].clone(), money["whole_history"].clone(), money["back_days"].clone(), money["still_reading"].clone()),
+        (json!(true), json!(true), json!(130), json!(false)),
+        "{money}"
+    );
+    let row = |address: &str| money["counterparties"].as_array().unwrap().iter().find(|r| r["address"] == address).cloned().unwrap_or_else(|| panic!("{address} is missing from {money}"));
+    // The wallet it funded four months ago, which paid it back: one of its own.
+    let own = row(&child);
+    assert_eq!((own["is"].clone(), own["out_sol"].clone(), own["in_sol"].clone(), own["out_payments"].clone()), (json!("own wallet (linked)"), json!(2.0), json!(0.5), json!(1)));
+    // The exchange it withdrew from, by name, and a stranger it paid once.
+    let exchange = row(BYBIT);
+    assert_eq!((exchange["is"].clone(), exchange["in_sol"].clone(), exchange.get("out_payments")), (json!("Bybit exchange wallet"), json!(5.0), None));
+    let paid = row(&shop);
+    assert_eq!((paid["is"].clone(), paid["out_usd"].clone(), paid["last_days_ago"].clone()), (json!("unknown"), json!(25.0), json!(90)));
+    // The trader's own wallets come first, and the wallet it started from is the subject, not a row.
+    assert_eq!(money["counterparties"][0]["address"], json!(child));
+    assert!(money["counterparties"].as_array().unwrap().iter().all(|r| r["address"] != WALLET));
 }
 
 #[tokio::test]

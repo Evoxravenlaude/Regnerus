@@ -266,7 +266,11 @@ async fn labels_mark_services_and_services_cannot_be_tracked_or_linked() {
     assert!(reply.contains("as binance 2 (cex_hot)"), "{reply}");
     assert_eq!(h.store.labels().await.unwrap()[0].name, "binance 2");
     assert!(h.say(ADMIN, "/labels").await[0].contains("cex_hot · binance 2"));
-    assert!(h.say(ADMIN, "/labels").await[0].contains("tip · jito"), "the seed is listed too");
+    // What ships with the bot is summed up in a line, not listed address by address.
+    let labels = h.say(ADMIN, "/labels").await.remove(0);
+    assert!(labels.contains("<b>Built in</b>: 112 exchange wallets of 24 exchanges") && labels.contains("OKX ×24") && labels.contains("Bybit ×2"), "{labels}");
+    assert!(labels.contains("10 other built-in addresses") && !labels.contains("tip · jito"), "{labels}");
+    assert!(labels.contains("<b>Added or learned here</b> (1)"), "{labels}");
 
     assert!(h.say(ADMIN, &format!("/track {OTHER}")).await[0].contains("labelled as a service: binance 2 (cex_hot)"));
     assert!(h.say(ADMIN, &format!("/track {JITO_TIP}")).await[0].contains("labelled as a service: jito (tip)"));

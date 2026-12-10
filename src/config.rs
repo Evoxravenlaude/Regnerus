@@ -104,6 +104,15 @@ pub struct Settings {
     pub scan_hops: u32,
     pub scan_wallets: usize,
     pub scan_credits: u64,
+    /// A tracked wallet's whole history is read for who it paid and who paid
+    /// it: this many transactions at most, the newest first. Zero turns the
+    /// reading off.
+    pub ledger_max_txs: usize,
+    /// Wallets of one trader whose history is read in full: the one it was
+    /// started from, then each wallet linked to it, in the order they link.
+    pub ledger_wallets: usize,
+    /// Addresses a wallet paid that get a closer look, per wallet read.
+    pub ledger_inspects: usize,
     /// Transactions read around an entity's buy when looking for co-buyers. Zero turns the scan off.
     pub cobuy_txs: usize,
     /// "Thinly bought": fewer distinct buyers than this in the window.
@@ -160,6 +169,8 @@ pub struct Settings {
     pub agent_sessions: usize,
     /// Earlier messages a question is sent with.
     pub agent_window: usize,
+    /// The length of one model reply, in tokens, reasoning included.
+    pub brain_max_tokens: u32,
 }
 
 /// What `EXECUTION_LIVE_ACK` must hold before a real order is sent.
@@ -239,6 +250,9 @@ impl Settings {
             scan_hops: (number("SCAN_HOPS", 2.0) as u32).clamp(1, 8),
             scan_wallets: (number("SCAN_WALLETS", 40.0) as usize).clamp(1, 2_000),
             scan_credits: number("SCAN_CREDITS", 400.0) as u64,
+            ledger_max_txs: (number("LEDGER_MAX_TXS", 2_000.0) as usize).min(20_000),
+            ledger_wallets: (number("LEDGER_WALLETS", 12.0) as usize).clamp(1, 100),
+            ledger_inspects: (number("LEDGER_INSPECTS", 60.0) as usize).clamp(1, 500),
             cobuy_txs: (number("COBUY_TXS", 20.0) as usize).min(100),
             cobuy_thin: (number("COBUY_THIN", 25.0) as usize).max(2),
             forensics_idle_s: (number("FORENSICS_IDLE_S", 5.0) as u64).max(1),
@@ -293,6 +307,7 @@ impl Settings {
             agent_idle_s: number("AGENT_IDLE_S", 600.0) as i64,
             agent_sessions: (number("AGENT_SESSIONS", 32.0) as usize).max(1),
             agent_window: (number("AGENT_WINDOW", 12.0) as usize).clamp(2, 40),
+            brain_max_tokens: (number("BRAIN_MAX_TOKENS", crate::brain::MAX_TOKENS as f64) as u32).clamp(256, 16_000),
         }
     }
 

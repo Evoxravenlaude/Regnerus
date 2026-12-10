@@ -1,16 +1,25 @@
 //! The label book: which addresses are services and not people.
 //!
-//! It starts from a small seed that is safe to ship: Jito's published tip
-//! accounts, and FOMO's relayer and fee owner, captured from real
-//! transactions. Everything else is added by an admin with `/label`, or
+//! It starts from a seed that is safe to ship: Jito's published tip
+//! accounts, FOMO's relayer and fee owner, captured from real transactions,
+//! and the public list of exchange wallets in `exchanges.rs`. Everything
+//! else is added by an admin with `/label`, learned by the service gate, or
 //! loaded from the database at start-up. A trading-app address is seeded only
 //! once it has been captured from real transactions.
+//!
+//! Who wins when two sources name one address: an admin over everything,
+//! the seed over what the bot learned on its own. A learned label is a
+//! guess ("a hub with 23 counterparties"), and it must never hide a name.
 
 use std::collections::HashMap;
 
 use parking_lot::RwLock;
 
+use super::exchanges::EXCHANGE_WALLETS;
 use crate::model::{Label, LabelClass};
+
+/// The `source` of a label the bot worked out by itself.
+pub const LEARNED: &str = "learned";
 
 /// Jito's mainnet tip accounts, as published in Jito's docs
 /// (`getTipAccounts`).
@@ -51,6 +60,9 @@ impl LabelBook {
         }
         book.set(Label { address: FOMO_SIGNER.to_string(), class: LabelClass::AppSigner, name: "fomo".to_string(), source: "seed".to_string() });
         book.set(Label { address: FOMO_FEE_OWNER.to_string(), class: LabelClass::AppFee, name: "fomo".to_string(), source: "seed".to_string() });
+        for (address, name) in EXCHANGE_WALLETS {
+            book.set(Label { address: (*address).to_string(), class: LabelClass::CexHot, name: (*name).to_string(), source: "seed".to_string() });
+        }
         book
     }
 
@@ -61,6 +73,17 @@ impl LabelBook {
     /// Adds or replaces. A later label wins, so an admin can correct a seed.
     pub fn set(&self, label: Label) {
         self.map.write().insert(label.address.clone(), label);
+    }
+
+    /// Adds a label unless it is a learned one and the address already has
+    /// a label that was not learned. False when it was left out.
+    pub fn lay(&self, label: Label) -> bool {
+        let mut map = self.map.write();
+        if label.source == LEARNED && map.get(&label.address).is_some_and(|known| known.source != LEARNED) {
+            return false;
+        }
+        map.insert(label.address.clone(), label);
+        true
     }
 
     pub fn remove(&self, address: &str) -> bool {

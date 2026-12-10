@@ -6,6 +6,7 @@
 pub mod back;
 pub mod dormant;
 pub mod exit;
+pub mod history;
 pub mod payers;
 pub mod service;
 pub mod unnamed;
@@ -75,6 +76,10 @@ pub enum Sweep {
 /// What a deposit address sweeping to an unnamed service is called until
 /// an admin names the service.
 pub const UNNAMED: &str = "unnamed";
+/// What an address is filed under once it is set aside as one of several
+/// at one unnamed service that a trader paid a single time each: the
+/// service's or someone else's, not the trader's own deposit address.
+pub const PAID_ONCE: &str = "paid-once";
 
 #[derive(Debug)]
 pub enum JobError {
@@ -108,9 +113,24 @@ pub type JobResult = Result<JobEnd, JobError>;
 
 pub(crate) const MAX_ATTEMPTS: i32 = 4;
 
-/// Runs a job may take. The dormant watch keeps looking on its own schedule.
+/// Runs a job may take. The dormant watch keeps looking on its own
+/// schedule; a history is read a chunk a run, and the card it reports to
+/// waits for what it queued.
 fn max_attempts(kind: &str) -> i32 {
-    if kind == "dormant" { dormant::SCHEDULE_S.len() as i32 + 1 } else { MAX_ATTEMPTS }
+    match kind {
+        "dormant" => dormant::SCHEDULE_S.len() as i32 + 1,
+        "history" | "payers" | "deepdone" => history::HISTORY_ATTEMPTS,
+        _ => MAX_ATTEMPTS,
+    }
+}
+
+/// Failures a job may have before it is given up. A chunked job's runs are
+/// mostly not failures, so it is not held to the small limit.
+fn max_failures(kind: &str) -> i32 {
+    match kind {
+        "history" | "payers" | "deepdone" => history::HISTORY_ATTEMPTS,
+        _ => MAX_ATTEMPTS,
+    }
 }
 
 /// Below this much SOL a transfer is dust (0.001 SOL).
@@ -157,6 +177,9 @@ impl App {
             "map" => self.job_map(&job).await,
             "review" => self.job_review(&job).await,
             "dormant" => self.job_dormant(&job).await,
+            "history" => self.job_history(&job).await,
+            "payers" => self.job_payers(&job).await,
+            "deepdone" => self.job_deep_done(&job).await,
             "born" => {
                 self.wallet_born(&job.subject).await;
                 Ok(JobEnd::Done)
@@ -172,7 +195,7 @@ impl App {
                 log::info!("{} for {} waits: {why}", job.kind, job.subject);
                 self.store.retry_job(job.id, self.now() + 3_600, &job.payload).await
             }
-            Err(JobError::Failed(why)) if job.attempts < MAX_ATTEMPTS => {
+            Err(JobError::Failed(why)) if job.attempts < max_failures(&job.kind) => {
                 log::warn!("{} for {} failed (attempt {}): {why}", job.kind, job.subject, job.attempts);
                 self.store.retry_job(job.id, self.now() + 300 * job.attempts as i64, &job.payload).await
             }
@@ -244,9 +267,11 @@ impl App {
     }
 
     /// The exchange a labelled hot wallet belongs to: the first word of its
-    /// label, so "Binance 2" and "Binance 3" are one exchange.
+    /// label, so "Binance 2" and "Binance 3" are one exchange. In lower
+    /// case, as an admin's label is kept, so a seeded "Bybit 2" and an
+    /// admin's "bybit" are one exchange too; the screens write it properly.
     pub fn exchange_of(&self, address: &str) -> Option<String> {
-        self.labels.get(address).filter(|l| l.class == LabelClass::CexHot).map(|l| l.name.split_whitespace().next().unwrap_or("exchange").to_string())
+        self.labels.get(address).filter(|l| l.class == LabelClass::CexHot).map(|l| l.name.split_whitespace().next().unwrap_or("exchange").to_ascii_lowercase())
     }
 
     /// The deposit test, on a sample of an address's history: its outflows
@@ -290,7 +315,12 @@ impl App {
     /// Marks an address that pays or collects from far too many wallets as a
     /// service, so it is never followed or linked again.
     pub async fn learn_hub(&self, address: &str, counterparties: usize) {
-        let label = Label { address: address.to_string(), class: LabelClass::Hub, name: format!("learned hub ({counterparties}+ counterparties)"), source: "learned".to_string() };
+        // Already named, by the seed or an admin: a guess adds nothing.
+        if self.labels.get(address).is_some_and(|l| l.source != crate::chain::solana::labels::LEARNED) {
+            return;
+        }
+        let label =
+            Label { address: address.to_string(), class: LabelClass::Hub, name: format!("learned hub ({counterparties}+ counterparties)"), source: crate::chain::solana::labels::LEARNED.to_string() };
         if self.store.put_label(&label).await.is_ok() {
             self.labels.set(label);
             log::info!("{address} learned as a hub ({counterparties} counterparties in one sample)");

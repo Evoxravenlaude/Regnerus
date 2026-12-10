@@ -5,6 +5,7 @@
 //!                       │  (cash-outs: exchange ▸ deposit address)        │
 //!                       ├▶ to check: possible wallets, funded-not-used    ├▶ behaviour
 //!                       ├▶ linked wallets                                 └▶ history
+//!                       ├▶ money in & out: everyone it paid or was paid by
 //!                       └▶ trades
 //! ```
 //!
@@ -18,12 +19,15 @@
 //! data, so « Back returns there without the bot remembering anything:
 //! `t` traders, `c` to check (all), `u` exchanges to name, `b<id>` an
 //! audit, `e<id>` a trader page, `x<id>` its cash-outs, `k<id>` its to-check
-//! list, `l<id>` its wallets, `d<prefix>` a deposit address (its first eight
-//! characters: an address and a tag must fit Telegram's 64 bytes).
+//! list, `l<id>` its wallets, `f<id>` its money in & out, `d<prefix>` a
+//! deposit address (its first eight characters: an address and a tag must
+//! fit Telegram's 64 bytes).
 
 use std::collections::BTreeMap;
 
-use crate::bot::cards::{PAGE_SIZE, account_url, addr_link, capitalised, fold, head, hint, link, mint_link, page_bounds, page_row, pairs, sol_text, swap_line, trade_line, tree, tx_url, usd_text};
+use crate::bot::cards::{
+    PAGE_SIZE, account_url, addr_link, capitalised, fold, head, hint, link, mint_link, page_bounds, page_row, pager, pairs, sol_text, swap_line, trade_line, tree, tx_url, usd_text,
+};
 use crate::bot::telegram::{Button, Card};
 use crate::identity::score::{LINK_AT, Verdict, describe, kind};
 use crate::model::*;
@@ -47,7 +51,7 @@ pub fn exchange_title(name: &str) -> String {
     if first.is_empty() || first == UNNAMED {
         return "Unknown exchange".to_string();
     }
-    EXCHANGES.iter().find(|known| known.eq_ignore_ascii_case(first)).map(|known| known.to_string()).unwrap_or_else(|| capitalised(first))
+    EXCHANGES.iter().copied().find(|known| known.eq_ignore_ascii_case(first)).or_else(|| crate::chain::solana::exchanges::written(first)).map(str::to_string).unwrap_or_else(|| capitalised(first))
 }
 
 /// SOL in a list: at most three decimals, and never a bare zero.
@@ -96,6 +100,7 @@ pub fn reason(kind_name: &str) -> &'static str {
         kind::DIRECT_FUNDING => "first funds came from it",
         kind::FUNDED_LINKED => "gave it its first funds",
         kind::SHARED_SINK => "pays the same address",
+        kind::TWO_WAY => "money went both ways with it",
         kind::CEX_HOP_TIGHT | kind::CEX_HOP_LOOSE | kind::CEX_HOP_WEAK => "exchange withdrawal fits its deposit",
         kind::HABIT => "funded the same way",
         kind::COBUY_SLOTS | kind::COBUY_MINUTE => "buys alongside it",
@@ -131,8 +136,11 @@ pub fn back_of(from: &str) -> Option<(String, String)> {
         'b' if !rest.is_empty() => ("« Audit".to_string(), format!("bt:{rest}")),
         'e' if !rest.is_empty() => (format!("« E#{rest}"), format!("ev:{rest}")),
         'x' if !rest.is_empty() => ("« Cash-outs".to_string(), format!("xc:{rest}")),
-        'k' if !rest.is_empty() => ("« To check".to_string(), format!("tc:{rest}")),
+        // A page of a list is `id.page`, a list of the Money page `id.list.page`:
+        // dots, since a colon ends the tag in button data.
+        'k' if !rest.is_empty() => ("« To check".to_string(), format!("tc:{}", rest.replace('.', ":"))),
         'l' if !rest.is_empty() => ("« Wallets".to_string(), format!("lw:{rest}")),
+        'f' if !rest.is_empty() => ("« Money".to_string(), format!("mt:{}", rest.replace('.', ":"))),
         'd' if !rest.is_empty() => ("« Deposit".to_string(), format!("dp:{rest}:v")),
         _ => return None,
     })
@@ -231,6 +239,10 @@ pub struct TraderView {
     pub scanned: bool,
     /// The scan queued when it was tracked has not finished.
     pub scanning: bool,
+    /// Its whole history is being read, or what that queued is still running.
+    pub reading: bool,
+    /// The reading is switched on: the Money page has something to show.
+    pub money: bool,
     pub to_check: usize,
     pub unused: usize,
     pub last_trade: Option<Trade>,
@@ -268,6 +280,8 @@ pub fn trader_card(view: &TraderView) -> Card {
     lines.push(format!("💸 {}", view.funder.as_deref().unwrap_or("Funded by: being looked up")));
     if view.scanning {
         lines.push(hint("⏳ Scanning its trail. The result lands on this card."));
+    } else if view.reading {
+        lines.push(hint("⏳ Reading its whole history for its other wallets. What it finds lands on this card."));
     }
     lines.push(String::new());
     if view.cashouts.is_empty() {
@@ -299,6 +313,9 @@ pub fn trader_card(view: &TraderView) -> Card {
     }
     keyboard.push(vec![Button::callback(crate::bot::cards::counted("🟡 To check", view.to_check), format!("tc:{id}")), Button::callback(format!("🔗 Wallets ({})", view.linked), format!("lw:{id}"))]);
     let mut row = vec![Button::callback("📈 Trades", format!("tr:{id}"))];
+    if view.money {
+        row.push(Button::callback("🧾 Money", format!("mt:{id}")));
+    }
     if let Some(root) = &view.root {
         row.push(Button::callback("🧭 Trail", format!("t:{root}")));
     }
@@ -603,7 +620,7 @@ pub fn wallet_card(view: &WalletCardView) -> Card {
             .iter()
             .map(|row| {
                 let tx = row.signatures.first().filter(|s| !s.is_empty()).map(|s| format!(" · {}", link(&tx_url(s), "tx"))).unwrap_or_default();
-                format!("{} · <b>{}</b>{tx}", esc(describe(&row.kind)), crate::bot::cards::signed(row.points))
+                format!("{}{} · <b>{}</b>{tx}", esc(describe(&row.kind)), two_way_amounts(row), crate::bot::cards::signed(row.points))
             })
             .collect();
         lines.extend(tree(rows));
@@ -668,6 +685,338 @@ pub fn wallet_card(view: &WalletCardView) -> Card {
     if let Some(back) = back_row(view.from.as_deref()) {
         keyboard.push(back);
     }
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+/// For money-both-ways evidence, how much each way: `(got 89.6 SOL in 20, sent back 12.3 SOL in 10)`.
+fn two_way_amounts(row: &Evidence) -> String {
+    if row.kind != kind::TWO_WAY {
+        return String::new();
+    }
+    let side = |key: &str| {
+        let part = row.details.get(key)?;
+        let paid = money(part.get("lamports")?.as_u64()?, part.get("usd_raw")?.as_u64()?);
+        Some((paid, part.get("txs")?.as_u64()?))
+    };
+    match (side("sent"), side("got")) {
+        (Some((sent, sent_n)), Some((got, got_n))) => format!(" (got {sent} in {sent_n}, sent back {got} in {got_n})"),
+        _ => String::new(),
+    }
+}
+
+/// What an address on the Money page is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Party {
+    /// One of this trader's linked wallets.
+    Own,
+    /// A possible wallet of this trader, with its score.
+    Possible(i32),
+    RuledOut,
+    /// Another trader's wallet.
+    Other(EntityId),
+    /// A labelled exchange wallet, by exchange.
+    Exchange(String),
+    /// Any other labelled service, by its label.
+    Service(String),
+    /// A deposit address at an exchange, and whether it is watched.
+    Deposit(String, DepositStatus),
+    Unknown,
+}
+
+/// One counterparty on the Money page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowRow {
+    pub who: String,
+    pub standing: Party,
+    /// What the trader's wallets sent it: lamports, dollars (raw), payments.
+    pub sent: (u64, u64, u32),
+    /// What it sent them.
+    pub got: (u64, u64, u32),
+    pub last: Option<i64>,
+}
+
+impl FlowRow {
+    fn both_ways(&self) -> bool {
+        self.sent.2 > 0 && self.got.2 > 0
+    }
+
+    fn line(&self) -> String {
+        let icon = match &self.standing {
+            Party::Own => "🔗".to_string(),
+            Party::Possible(score) => format!("🟡 {score} ·"),
+            Party::RuledOut => "❌".to_string(),
+            Party::Other(entity) => format!("👤 E#{entity} ·"),
+            Party::Exchange(name) => format!("🏦 <b>{}</b> ·", esc(name)),
+            Party::Service(name) => format!("🏷 {} ·", esc(name)),
+            Party::Deposit(name, status) => format!("📥 <b>{}</b>{} ·", esc(name), if *status == DepositStatus::Qualified { " 👁" } else { "" }),
+            Party::Unknown => "⚪".to_string(),
+        };
+        let side = |word: &str, (lamports, usd, txs): (u64, u64, u32)| if txs == 0 { String::new() } else { format!(" · {word} {txs}× {}", money(lamports, usd)) };
+        format!("{icon} {}{}{}", addr_link(&self.who), side("out", self.sent), side("in", self.got))
+    }
+}
+
+/// A service that gave the trader a new address for every payment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OneTimeRow {
+    pub service: String,
+    pub count: usize,
+    pub lamports: u64,
+    pub usd_raw: u64,
+}
+
+/// Raw characters a Money overview may take. Telegram holds 4,096 a message
+/// and a card is cut at 3,900: an address row is a link, about 170 of them.
+const MONEY_CHARS: usize = 3_700;
+/// What a list is sure of on the overview: its title, its first row and its
+/// "and N more".
+const LIST_CHARS: usize = 270;
+/// An "and N more" line.
+const MORE_CHARS: usize = 60;
+
+/// The lists a Money page sorts counterparties into, in the order shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoneyList {
+    Own,
+    Exchanges,
+    BothWays,
+    PaidOut,
+    PaidIn,
+    Services,
+}
+
+impl MoneyList {
+    pub const ALL: [MoneyList; 6] = [MoneyList::Own, MoneyList::Exchanges, MoneyList::BothWays, MoneyList::PaidOut, MoneyList::PaidIn, MoneyList::Services];
+
+    /// The list a counterparty belongs to.
+    fn of(row: &FlowRow) -> MoneyList {
+        match row.standing {
+            Party::Own => MoneyList::Own,
+            Party::Exchange(_) | Party::Deposit(..) => MoneyList::Exchanges,
+            Party::Service(_) => MoneyList::Services,
+            _ if row.both_ways() => MoneyList::BothWays,
+            _ if row.sent.2 > 0 => MoneyList::PaidOut,
+            _ => MoneyList::PaidIn,
+        }
+    }
+
+    /// Its letter in button data.
+    pub fn tag(self) -> char {
+        match self {
+            MoneyList::Own => 'o',
+            MoneyList::Exchanges => 'x',
+            MoneyList::BothWays => 'b',
+            MoneyList::PaidOut => 'p',
+            MoneyList::PaidIn => 'i',
+            MoneyList::Services => 's',
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<MoneyList> {
+        let mut letters = tag.chars();
+        let letter = letters.next().filter(|_| letters.next().is_none())?;
+        MoneyList::ALL.into_iter().find(|list| list.tag() == letter)
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            MoneyList::Own => "🔗 Its own wallets",
+            MoneyList::Exchanges => "🏦 Exchanges",
+            MoneyList::BothWays => "↔️ Both ways",
+            MoneyList::PaidOut => "➡️ Paid out only",
+            MoneyList::PaidIn => "⬅️ Paid in only",
+            MoneyList::Services => "🏷 Services",
+        }
+    }
+
+    /// Its button on the overview.
+    fn button(self) -> &'static str {
+        match self {
+            MoneyList::Own => "🔗 Own",
+            MoneyList::Exchanges => "🏦 Exchanges",
+            MoneyList::BothWays => "↔️ Both ways",
+            MoneyList::PaidOut => "➡️ Paid out",
+            MoneyList::PaidIn => "⬅️ Paid in",
+            MoneyList::Services => "🏷 Services",
+        }
+    }
+
+    /// Rows of it the overview shows at most.
+    fn shown(self) -> usize {
+        match self {
+            MoneyList::Own => 10,
+            MoneyList::Exchanges => 6,
+            MoneyList::BothWays => 4,
+            MoneyList::PaidOut => 3,
+            MoneyList::PaidIn | MoneyList::Services => 2,
+        }
+    }
+
+    /// What it holds, in a line.
+    fn about(self) -> &'static str {
+        match self {
+            MoneyList::Own => "Wallets linked to this trader that its other wallets paid or were paid by.",
+            MoneyList::Exchanges => "Exchange wallets, and its deposit addresses at an exchange (👁 is watched for new payers).",
+            MoneyList::BothWays => "Money went out and came back. Short of a shared deposit address, that is the strongest sign of one owner.",
+            MoneyList::PaidOut => "Paid by the trader and never paid back: other people, or wallets it funded and left.",
+            MoneyList::PaidIn => "Paid the trader and got nothing back: funders, buyers, airdrops.",
+            MoneyList::Services => "Labelled programs and services, not people.",
+        }
+    }
+}
+
+pub struct MoneyView {
+    pub entity: Entity,
+    /// The reading is switched on.
+    pub enabled: bool,
+    /// Wallets of the trader whose history was read, of how many linked.
+    pub wallets_read: usize,
+    pub wallets_linked: usize,
+    /// Transactions read, all wallets together.
+    pub read: usize,
+    /// A reading is under way, or what it queued is still running.
+    pub reading: bool,
+    /// Every wallet read was read back to its first transaction.
+    pub whole: bool,
+    /// How many of the wallets read were.
+    pub wallets_whole: usize,
+    pub oldest_at: Option<i64>,
+    pub rows: Vec<FlowRow>,
+    pub one_times: Vec<OneTimeRow>,
+    pub banner: Option<String>,
+    pub now: i64,
+}
+
+/// Money in & out: everyone a trader's wallets paid or were paid by, over
+/// their whole history, sorted into what each one is.
+pub fn money_card(view: &MoneyView) -> Card {
+    let id = view.entity.id;
+    let mut lines = Vec::new();
+    if let Some(banner) = &view.banner {
+        lines.push(banner.clone());
+        lines.push(String::new());
+    }
+    lines.push(head("🧾", &format!("Money in &amp; out · {}", esc(&view.entity.tag()))));
+    let back = vec![Button::callback(format!("« E#{id}"), format!("ev:{id}"))];
+    if !view.enabled {
+        lines.push(hint("Reading whole histories is switched off here (LEDGER_MAX_TXS=0)."));
+        return Card { ephemeral: false, text: lines.join("\n"), keyboard: vec![back] };
+    }
+    if view.wallets_read == 0 {
+        lines.push(hint(if view.reading {
+            "⏳ Reading its history. Open this page again in a few minutes."
+        } else {
+            "Its history has not been read yet. 📖 Read it finds every wallet it paid or was paid by, however long ago."
+        }));
+        let mut keyboard = Vec::new();
+        if !view.reading {
+            keyboard.push(vec![Button::callback("📖 Read its history", format!("mu:{id}")).success()]);
+        }
+        keyboard.push(back);
+        return Card { ephemeral: false, text: lines.join("\n"), keyboard };
+    }
+    let since = view.oldest_at.map(|at| format!(", going back {} ", ago(view.now - at))).unwrap_or_else(|| " ".to_string());
+    let reach = if view.whole {
+        "all of it".to_string()
+    } else if view.wallets_whole == 0 || view.wallets_read <= 1 {
+        "the newest part".to_string()
+    } else {
+        format!("{} in full, {} from the newest only", view.wallets_whole, view.wallets_read - view.wallets_whole)
+    };
+    let wallets = match (view.wallets_read, view.wallets_linked) {
+        (_, 0 | 1) => "its wallet".to_string(),
+        (read, linked) if read >= linked => format!("its {linked} wallets"),
+        (read, linked) => format!("{read} of its {linked} wallets"),
+    };
+    lines.push(hint(&format!("Plain sends in {} of {wallets}{since}({reach}). Swaps are not counted.", count(fmt_units(view.read as u64, 0, 0), "transaction", "transactions"))));
+    if view.reading {
+        lines.push(hint("⏳ Still reading: this page fills in as it goes."));
+    }
+
+    // What closes the page is written first, so the lists know their room.
+    let mut close = Vec::new();
+    if !view.one_times.is_empty() {
+        close.push(String::new());
+        close.push("<b>🔁 One-time addresses</b>".to_string());
+        for row in view.one_times.iter().take(3) {
+            close.push(format!("{} · {} paid, {} in all", addr_link(&row.service), count(row.count, "address", "addresses"), money(row.lamports, row.usd_raw)));
+        }
+        if view.one_times.len() > 3 {
+            close.push(hint(&format!("and {} more", view.one_times.len() - 3)));
+        }
+        close.push(hint("A new address for every payment, all emptied into the one above: a swap or payment service, not its wallets."));
+    }
+    if view.rows.is_empty() && view.one_times.is_empty() {
+        close.push(hint("No plain sends in what was read: it only swaps."));
+    }
+    let size = |lines: &[String]| lines.iter().map(|line| line.chars().count() + 1).sum::<usize>();
+    let lists: Vec<(MoneyList, Vec<&FlowRow>)> =
+        MoneyList::ALL.into_iter().map(|list| (list, view.rows.iter().filter(|row| MoneyList::of(row) == list).collect::<Vec<_>>())).filter(|(_, rows)| !rows.is_empty()).collect();
+    // One message holds every list's top rows, the first lists first; a
+    // list's button opens all of it, ten to a page.
+    let mut room = MONEY_CHARS.saturating_sub(size(&lines) + size(&close));
+    let mut buttons: Vec<Button> = Vec::new();
+    for (index, (list, rows)) in lists.iter().enumerate() {
+        let below = (lists.len() - index - 1) * LIST_CHARS;
+        let mut part = vec![String::new(), format!("<b>{}</b> ({})", list.title(), rows.len())];
+        let mut shown = 0;
+        for row in rows.iter().take(list.shown()) {
+            let line = row.line();
+            // Room is kept for this list's own "and N more" too.
+            if shown > 0 && size(&part) + line.chars().count() + 1 + MORE_CHARS + below > room {
+                break;
+            }
+            part.push(line);
+            shown += 1;
+        }
+        if rows.len() > shown {
+            part.push(hint(&format!("and {} more: {} below", rows.len() - shown, list.button())));
+        }
+        room = room.saturating_sub(size(&part));
+        lines.extend(part);
+        buttons.push(Button::callback(format!("{} · {}", list.button(), rows.len()), format!("mt:{id}:{}", list.tag())));
+    }
+    lines.extend(close);
+    let mut keyboard = pairs(buttons);
+    let mut last = back;
+    if !view.reading {
+        last.push(Button::callback("🔄 Update", format!("mu:{id}")));
+    }
+    keyboard.push(last);
+    Card { ephemeral: false, text: lines.join("\n"), keyboard }
+}
+
+/// One list of the Money page in full: ten counterparties a page, each with
+/// when it last moved money and a button that opens it.
+pub fn money_list_card(view: &MoneyView, list: MoneyList, page: usize) -> Card {
+    let id = view.entity.id;
+    let rows: Vec<&FlowRow> = view.rows.iter().filter(|row| MoneyList::of(row) == list).collect();
+    let (page, pages) = page_bounds(rows.len(), page);
+    let mut lines = vec![head("🧾", &format!("Money in &amp; out · {}", esc(&view.entity.tag()))), format!("<b>{}</b> ({})", list.title(), rows.len()), hint(list.about())];
+    if rows.is_empty() {
+        lines.push(hint("Nothing here now."));
+    }
+    // « Money on what a row opens comes back to this page of this list.
+    let from = format!("f{id}.{}.{}", list.tag(), page + 1);
+    let mut buttons = Vec::new();
+    for (index, row) in rows.iter().enumerate().skip(page * PAGE_SIZE).take(PAGE_SIZE) {
+        let n = index + 1;
+        let when = row.last.map(|at| format!(" · {} ago", ago(view.now - at))).unwrap_or_default();
+        lines.push(format!("{n}. {}{when}", row.line()));
+        let data = match &row.standing {
+            // A labelled wallet has no page of its own: its link opens it.
+            Party::Exchange(_) | Party::Service(_) => continue,
+            Party::Deposit(..) => format!("dp:{}:v:{from}", row.who),
+            _ => format!("wc:{}:{from}", row.who),
+        };
+        buttons.push(Button::callback(format!("{n} · {}", short(&row.who)), data));
+    }
+    let mut keyboard = pairs(buttons);
+    let nav = pager(page, pages, |number| format!("mt:{id}:{}:{number}", list.tag()));
+    if !nav.is_empty() {
+        keyboard.push(nav);
+    }
+    keyboard.push(vec![Button::callback("« Money", format!("mt:{id}"))]);
     Card { ephemeral: false, text: lines.join("\n"), keyboard }
 }
 
@@ -758,7 +1107,9 @@ pub fn to_check_card(entity: Option<&Entity>, rows: &[CheckRow], unused: &[Unuse
     }
     let (page, pages) = page_bounds(rows.len(), page);
     let shown = &rows[(page * PAGE_SIZE).min(rows.len())..((page + 1) * PAGE_SIZE).min(rows.len())];
+    // « To check on what a row opens comes back to the page it was on.
     let from = match entity {
+        Some(e) if page > 0 => format!("k{}.{}", e.id, page + 1),
         Some(e) => format!("k{}", e.id),
         None => "c".to_string(),
     };
@@ -773,7 +1124,7 @@ pub fn to_check_card(entity: Option<&Entity>, rows: &[CheckRow], unused: &[Unuse
         lines.push(format!("{n}. {} · <b>{}</b>{owner}{why}", addr_link(&row.wallet.address), row.wallet.score));
         buttons.push(Button::callback(format!("{n} · {} · {}", short(&row.wallet.address), row.wallet.score), format!("wc:{}:{from}", row.wallet.address)));
     }
-    if !unused.is_empty() {
+    if !unused.is_empty() && page == 0 {
         lines.push(String::new());
         lines.push(format!("<b>⏳ Funded by it, not used yet</b> ({})", unused.len()));
         lines.push(hint("A fresh wallet, or a deposit address its exchange has not emptied: the first move decides."));
@@ -786,11 +1137,12 @@ pub fn to_check_card(entity: Option<&Entity>, rows: &[CheckRow], unused: &[Unuse
         }
     }
     let mut keyboard = pairs(buttons);
-    if entity.is_none() {
-        let nav = page_row("candidates", page, pages);
-        if !nav.is_empty() {
-            keyboard.push(nav);
-        }
+    let nav = match entity {
+        Some(e) => pager(page, pages, |number| format!("tc:{}:{number}", e.id)),
+        None => page_row("candidates", page, pages),
+    };
+    if !nav.is_empty() {
+        keyboard.push(nav);
     }
     if let Some(e) = entity {
         keyboard.push(vec![Button::callback(format!("« E#{}", e.id), format!("ev:{}", e.id))]);
@@ -1161,6 +1513,7 @@ mod tests {
         assert_eq!(exchange_title("bybit"), "Bybit");
         assert_eq!(exchange_title("okx 2"), "OKX");
         assert_eq!(exchange_title("bitvavo"), "Bitvavo");
+        assert_eq!(exchange_title("htx"), "HTX", "an exchange from the seeded list keeps its spelling");
         assert_eq!(exchange_title(UNNAMED), "Unknown exchange");
     }
 
@@ -1178,6 +1531,13 @@ mod tests {
         assert_eq!(back_of("e5"), Some(("« E#5".to_string(), "ev:5".to_string())));
         assert_eq!(back_of("dAbCdEfGh"), Some(("« Deposit".to_string(), "dp:AbCdEfGh:v".to_string())));
         assert_eq!(back_of("c").map(|b| b.1), Some("m:candidates".to_string()));
+        // A page of a list, and a list of the Money page: back to that page.
+        assert_eq!(back_of("k5"), Some(("« To check".to_string(), "tc:5".to_string())));
+        assert_eq!(back_of("k5.2"), Some(("« To check".to_string(), "tc:5:2".to_string())));
+        assert_eq!(back_of("f5"), Some(("« Money".to_string(), "mt:5".to_string())));
+        assert_eq!(back_of("f5.p.3"), Some(("« Money".to_string(), "mt:5:p:3".to_string())));
+        assert_eq!(MoneyList::ALL.map(|list| MoneyList::from_tag(&list.tag().to_string())), MoneyList::ALL.map(Some));
+        assert_eq!((MoneyList::from_tag(""), MoneyList::from_tag("z"), MoneyList::from_tag("px")), (None, None, None));
         assert_eq!(back_of(""), None);
         assert_eq!(back_of("e"), None);
     }

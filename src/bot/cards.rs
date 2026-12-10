@@ -120,15 +120,21 @@ pub fn page_bounds(len: usize, page: usize) -> (usize, usize) {
 /// ⬅️ Prev · n/N · Next ➡️, each only where it applies. `screen` takes the
 /// page number (counted from 1) as its argument.
 pub(crate) fn page_row(screen: &str, page: usize, pages: usize) -> Vec<Button> {
+    pager(page, pages, |number| format!("m:{screen} {number}"))
+}
+
+/// The same row for any screen: `data` gives the button data of a page
+/// number (counted from 1).
+pub(crate) fn pager(page: usize, pages: usize, data: impl Fn(usize) -> String) -> Vec<Button> {
     let mut row = Vec::new();
     if page > 0 {
-        row.push(Button::callback("⬅️ Prev", format!("m:{screen} {page}")));
+        row.push(Button::callback("⬅️ Prev", data(page)));
     }
     if pages > 1 {
-        row.push(Button::callback(format!("{}/{pages}", page + 1), format!("m:{screen} {}", page + 1)));
+        row.push(Button::callback(format!("{}/{pages}", page + 1), data(page + 1)));
     }
     if page + 1 < pages {
-        row.push(Button::callback("Next ➡️", format!("m:{screen} {}", page + 2)));
+        row.push(Button::callback("Next ➡️", data(page + 2)));
     }
     row
 }
@@ -639,11 +645,37 @@ pub fn labels_card(labels: &[Label]) -> Card {
     if labels.is_empty() {
         return Card::text(format!("{}\n{}", head("🏷", "Labels"), hint("No labels. Add one with <code>/label ADDRESS class name</code>.")));
     }
+    // What ships with the bot is summed up; what was added or learned here is listed.
+    let (seeded, added): (Vec<&Label>, Vec<&Label>) = labels.iter().partition(|label| label.source == "seed");
     let mut lines = vec![head("🏷", &format!("Labels ({})", labels.len())), String::new()];
-    let rows = labels.iter().take(60).map(|label| format!("{} · {} · {} · {}", label.class, esc(&label.name), addr_link(&label.address), esc(&label.source))).collect();
-    lines.extend(fold(rows));
-    if labels.len() > 60 {
-        lines.push(hint(&format!("and {} more", labels.len() - 60)));
+    if !seeded.is_empty() {
+        let mut exchanges: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        for label in seeded.iter().filter(|l| l.class == LabelClass::CexHot) {
+            *exchanges.entry(label.name.split_whitespace().next().unwrap_or("exchange").to_string()).or_insert(0) += 1;
+        }
+        let wallets: usize = exchanges.values().sum();
+        let other = seeded.len() - wallets;
+        let mut names: Vec<(String, usize)> = exchanges.into_iter().collect();
+        names.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let listed: Vec<String> = names.iter().map(|(name, n)| if *n > 1 { format!("{} ×{n}", esc(name)) } else { esc(name) }).collect();
+        if wallets > 0 {
+            lines.push(format!("🏦 <b>Built in</b>: {} of {}", crate::util::count(wallets, "exchange wallet", "exchange wallets"), crate::util::count(names.len(), "exchange", "exchanges")));
+            lines.push(hint(&listed.join(" · ")));
+        }
+        if other > 0 {
+            lines.push(hint(&format!("and {} (tips, trading apps)", crate::util::count(other, "other built-in address", "other built-in addresses"))));
+        }
+        lines.push(String::new());
+    }
+    if added.is_empty() {
+        lines.push(hint("Nothing added here yet. <code>/label ADDRESS class name</code> adds one."));
+    } else {
+        lines.push(format!("<b>Added or learned here</b> ({})", added.len()));
+        let rows = added.iter().take(60).map(|label| format!("{} · {} · {} · {}", label.class, esc(&label.name), addr_link(&label.address), esc(&label.source))).collect();
+        lines.extend(fold(rows));
+        if added.len() > 60 {
+            lines.push(hint(&format!("and {} more", added.len() - 60)));
+        }
     }
     Card::text(lines.join("\n"))
 }

@@ -158,10 +158,12 @@ impl App {
             known => {
                 // The other direction: a plain wallet that gave a linked
                 // wallet its first SOL is a parent in sight. Evidence, not
-                // a link: an admin or more evidence settles it.
+                // a link: an admin or more evidence settles it. A wallet
+                // already possible for the trader gets it as well: with what
+                // made it possible, this is often what settles it.
                 let child = self.store.wallet(wallet).await?.filter(|w| w.state == WalletState::Linked);
                 if let Some(entity) = child.and_then(|w| w.entity_id)
-                    && known.as_ref().is_none_or(|w| w.entity_id != Some(entity) || w.state == WalletState::Seen)
+                    && known.as_ref().is_none_or(|w| w.entity_id != Some(entity) || matches!(w.state, WalletState::Seen | WalletState::Candidate))
                 {
                     let details = json!({ "funded": wallet, "lamports": funder.lamports, "mint": funder.mint });
                     self.add_evidence(&funder.funder, entity, kind::FUNDED_LINKED, None, vec![funder.signature.clone()], details, Unique::Key(funder.signature.clone())).await?;

@@ -448,6 +448,12 @@ impl Store for MemoryStore {
         Ok((count(JobStatus::Queued), count(JobStatus::Running)))
     }
 
+    async fn pending_jobs(&self, entity: EntityId, kinds: &[&str], due_by: i64) -> StoreResult<i64> {
+        let inner = self.inner.lock();
+        let live = |j: &&Job| j.status == JobStatus::Running || (j.status == JobStatus::Queued && j.run_after <= due_by);
+        Ok(inner.jobs.iter().filter(|j| j.entity_id == Some(entity) && kinds.contains(&j.kind.as_str())).filter(live).count() as i64)
+    }
+
     async fn put_doc(&self, kind: &str, key: &str, value: &serde_json::Value, _now: i64) -> StoreResult<()> {
         self.inner.lock().docs.insert((kind.to_string(), key.to_string()), value.clone());
         Ok(())

@@ -24,10 +24,11 @@ use crate::model::*;
 use crate::obs::budget::Lane;
 use crate::store::StoreResult;
 use crate::trail::dormant::DORMANT;
+use crate::trail::history::{HISTORY_ATTEMPTS, counters};
 use crate::trail::payers::{PAYERS, PayerBook, payers_of, sweep_address};
 use crate::trail::unnamed::HELD;
 use crate::trail::walk::SCAN_QUEUED;
-use crate::trail::{Sweep, UNNAMED};
+use crate::trail::{PAID_ONCE, Sweep, UNNAMED};
 use crate::util::{ago, esc, is_solana_address};
 
 /// A pasted list is audited this many wallets at a time.
@@ -38,6 +39,36 @@ const ANCHOR: &str = "anchor";
 const BATCH: &str = "batch";
 /// How long a card says its scan is coming.
 const SCAN_PATIENCE_S: i64 = 2 * 3_600;
+/// Findings listed on the card a scan or a reading lands on.
+const FOUND_SHOWN: usize = 10;
+
+/// What a held line is about: the address it links, or the line itself.
+fn subject_of(line: &str) -> &str {
+    line.split_once("href=\"").and_then(|(_, rest)| rest.split_once('"')).map(|(url, _)| url).unwrap_or(line)
+}
+
+/// The lines of what a reading found, as its card lists them: one for each
+/// address, the latest (a wallet that was possible and is linked now is
+/// listed as linked), the linked wallets first, then the possible ones,
+/// then the questions.
+fn found_lines(held: &crate::app::Held) -> Vec<&str> {
+    let mut lines: Vec<&str> = Vec::new();
+    for (line, _) in held.iter().rev() {
+        if !lines.iter().any(|kept| subject_of(kept) == subject_of(line)) {
+            lines.push(line);
+        }
+    }
+    lines.reverse();
+    lines.sort_by_key(|line| match line.chars().next() {
+        Some('🔗') => 0,
+        Some('🟡') => 1,
+        Some('❓') => 2,
+        _ => 3,
+    });
+    lines
+}
+/// The work a reading of a wallet's history sets off, by job kind.
+const DEEP_KINDS: &[&str] = &["history", "inspect", "trace_back", "payers", "born", "review"];
 
 /// What tracking an address came to.
 pub enum Tracked {
@@ -177,27 +208,49 @@ impl App {
     /// so later scans add to it. False when there is no card, or it could
     /// not be edited: the caller sends the result instead.
     pub(crate) async fn refresh_anchor(self: &Arc<Self>, account: AccountId, anchor: &str, entity: Option<EntityId>, held: &crate::app::Held) -> bool {
+        self.redraw_anchor(account, anchor, entity, held, "✅ <b>Trail scanned.</b>", true).await
+    }
+
+    /// `refresh_anchor` with the banner's first words given. `keep` is
+    /// whether an audit card keeps the lines for good: a progress redraw
+    /// shows them without keeping them, so they are not listed twice.
+    pub(crate) async fn redraw_anchor(self: &Arc<Self>, account: AccountId, anchor: &str, entity: Option<EntityId>, held: &crate::app::Held, title: &str, keep: bool) -> bool {
         let Ok(Some(doc)) = self.store.doc(ANCHOR, &format!("{account}:{anchor}")).await else { return false };
         let (Some(chat), Some(message)) = (doc.get("chat").and_then(Value::as_i64), doc.get("message").and_then(Value::as_i64)) else { return false };
         let Ok(Some(owner)) = self.store.account(account).await else { return false };
         let card = match anchor.split_once(':') {
             Some(("e", id)) => {
-                let mut banner = "✅ <b>Trail scanned.</b>".to_string();
+                let mut banner = title.to_string();
                 if held.is_empty() {
                     banner.push_str(" Nothing new beyond what is below.");
                 } else {
-                    banner.push_str(" Found:");
-                    for (line, _) in held.iter().take(6) {
-                        banner.push_str(&format!("\n• {line}"));
+                    // A question about an address since set aside is not one any more.
+                    let mut lines = Vec::new();
+                    for line in found_lines(held) {
+                        let stale = match (line.starts_with('❓'), subject_of(line).rsplit('/').next()) {
+                            (true, Some(address)) => matches!(self.store.doc(HELD, address).await, Ok(None)),
+                            _ => false,
+                        };
+                        if !stale {
+                            lines.push(line);
+                        }
                     }
-                    if held.len() > 6 {
-                        banner.push_str(&format!("\n{}", crate::bot::cards::hint(&format!("and {} more", held.len() - 6))));
+                    if lines.is_empty() {
+                        banner.push_str(" Nothing new beyond what is below.");
+                    } else {
+                        banner.push_str(" Found:");
+                        for line in lines.iter().take(FOUND_SHOWN) {
+                            banner.push_str(&format!("\n• {line}"));
+                        }
+                        if lines.len() > FOUND_SHOWN {
+                            banner.push_str(&format!("\n{}", crate::bot::cards::hint(&format!("and {} more: see 🔗 Wallets and 🟡 To check", lines.len() - FOUND_SHOWN))));
+                        }
                     }
                 }
                 self.trader_page(&owner, id.parse().unwrap_or(0), None, Some(banner)).await
             }
             Some(("b", id)) => {
-                if !held.is_empty() {
+                if !held.is_empty() && keep {
                     let key = format!("{account}:{id}");
                     let Ok(Some(mut audit)) = self.store.doc(BATCH, &key).await else { return false };
                     let who = entity.map(|e| format!("E#{e}: ")).unwrap_or_default();
@@ -256,7 +309,8 @@ impl App {
         let mut shared = 0;
         for deposit in self.store.deposits_of(entity).await? {
             if deposit.status == DepositStatus::Rejected {
-                shared += 1;
+                // Addresses set aside as paid a single time are summed up on the Money page.
+                shared += usize::from(deposit.exchange != PAID_ONCE);
                 continue;
             }
             let book = self.payer_book(&deposit.address).await;
@@ -316,7 +370,10 @@ impl App {
             None => (None, false, false),
         };
         let (cashouts, shared) = self.cashouts(id).await?;
+        let reading = self.settings.ledger_max_txs > 0 && self.store.pending_jobs(id, &["history"], self.now() + SCAN_PATIENCE_S).await? > 0;
         let view = TraderView {
+            reading,
+            money: self.settings.ledger_max_txs > 0,
             follow: self.follow_mode(account.id, id).await?,
             linked: linked.len(),
             root,
@@ -335,6 +392,156 @@ impl App {
             entity,
         };
         Ok(trader_card(&view))
+    }
+
+    /// Money in & out: every counterparty of the trader's wallets whose
+    /// history was read, with what each one is. Reads nothing from the chain.
+    pub(crate) async fn money_page(&self, id: EntityId, banner: Option<String>) -> StoreResult<Card> {
+        Ok(match self.money_view(id, banner).await? {
+            Some(view) => money_card(&view),
+            None => Card::text(format!("There is no trader E#{id}.")),
+        })
+    }
+
+    /// One list of the Money page in full, a page of it.
+    pub(crate) async fn money_list_page(&self, id: EntityId, list: MoneyList, page: usize) -> StoreResult<Card> {
+        Ok(match self.money_view(id, None).await? {
+            Some(view) if view.enabled && view.wallets_read > 0 => money_list_card(&view, list, page),
+            Some(view) => money_card(&view),
+            None => Card::text(format!("There is no trader E#{id}.")),
+        })
+    }
+
+    /// Everyone a trader's wallets paid or were paid by over the history
+    /// read so far, with what each one is. The Money page and the brain's
+    /// `money` tool both read this.
+    pub(crate) async fn money_view(&self, id: EntityId, banner: Option<String>) -> StoreResult<Option<MoneyView>> {
+        let Some(entity) = self.store.entity(id).await? else { return Ok(None) };
+        let ledgers = self.ledgers_of(id).await;
+        let wallets: Vec<Wallet> = self.store.wallets_of(id).await?.into_iter().filter(|w| w.state == WalletState::Linked).collect();
+        // The wallet the trader was started from is the page's subject, not a row on it.
+        let root = wallets.iter().find(|w| w.linked_by == Some(LinkedBy::Root)).map(|w| w.address.clone());
+        let linked: Vec<String> = wallets.into_iter().map(|w| w.address).collect();
+        let mut rows = Vec::new();
+        for counter in counters(&ledgers) {
+            if (counter.sent_txs == 0 && counter.got_txs == 0) || root.as_deref() == Some(counter.who.as_str()) {
+                continue;
+            }
+            let who = counter.who.as_str();
+            let standing = if let Some(exchange) = self.exchange_of(who) {
+                Party::Exchange(exchange_title(&exchange))
+            } else if let Some(label) = self.labels.get(who) {
+                Party::Service(label.name)
+            } else if let Some(deposit) = self.store.deposit(who).await?.filter(|d| d.exchange != PAID_ONCE) {
+                Party::Deposit(exchange_title(&deposit.exchange), deposit.status)
+            } else {
+                match self.store.wallet(who).await? {
+                    Some(w) if w.entity_id == Some(id) => match w.state {
+                        WalletState::Linked => Party::Own,
+                        WalletState::Candidate => Party::Possible(w.score),
+                        WalletState::Rejected => Party::RuledOut,
+                        WalletState::Seen => Party::Unknown,
+                    },
+                    Some(w) if w.state == WalletState::Linked => Party::Other(w.entity_id.unwrap_or_default()),
+                    _ => Party::Unknown,
+                }
+            };
+            rows.push(FlowRow {
+                who: counter.who.clone(),
+                standing,
+                sent: (counter.sent.lamports, counter.sent.usd_raw, counter.sent_txs),
+                got: (counter.got.lamports, counter.got.usd_raw, counter.got_txs),
+                last: counter.last,
+            });
+        }
+        // The trader's own wallets and its possible ones first, then by money moved (as `counters` has them).
+        rows.sort_by_key(|row| match row.standing {
+            Party::Own => 0,
+            Party::Possible(_) => 1,
+            _ => 2,
+        });
+        let one_times = self.one_times_of(id).await.into_iter().map(|o| OneTimeRow { service: o.service, count: o.count, lamports: o.amount.lamports, usd_raw: o.amount.usd_raw }).collect();
+        let started: Vec<&crate::trail::history::Ledger> = ledgers.iter().filter(|l| l.read > 0 || l.done).collect();
+        // A scan under way reads the history when it ends: nothing to press meanwhile.
+        let kinds: &[&str] = if ledgers.is_empty() { &["history", "walk"] } else { &["history"] };
+        let view = MoneyView {
+            enabled: self.settings.ledger_max_txs > 0,
+            wallets_read: started.len(),
+            wallets_linked: linked.len(),
+            read: ledgers.iter().map(|l| l.read).sum(),
+            reading: self.store.pending_jobs(id, kinds, self.now() + SCAN_PATIENCE_S).await? > 0,
+            whole: !started.is_empty() && started.iter().all(|l| l.whole),
+            wallets_whole: started.iter().filter(|l| l.whole).count(),
+            oldest_at: ledgers.iter().filter_map(|l| l.oldest_at).min(),
+            rows,
+            one_times,
+            banner,
+            now: self.now(),
+            entity,
+        };
+        Ok(Some(view))
+    }
+
+    /// 📖 Read / 🔄 Update on the Money page: reads the history of the
+    /// trader's wallets (again, from the top, when already read) and redraws
+    /// the page pressed on when everything it set off has run.
+    pub(crate) async fn read_money(self: &Arc<Self>, id: EntityId, chat: i64, message_id: i64) -> StoreResult<String> {
+        if self.settings.ledger_max_txs == 0 {
+            return Ok("Reading whole histories is switched off here.".to_string());
+        }
+        let mut wallets: Vec<Wallet> = self.store.wallets_of(id).await?.into_iter().filter(|w| w.state == WalletState::Linked).collect();
+        wallets.sort_by_key(|w| (w.linked_by != Some(LinkedBy::Root), w.first_seen));
+        let mut started = 0;
+        for (index, wallet) in wallets.iter().take(self.settings.ledger_wallets).enumerate() {
+            // The first wallet's job carries the card to redraw.
+            let extra = if index == 0 { json!({ "chat": chat, "anchor": format!("m:{message_id}") }) } else { json!({}) };
+            if self.refresh_history(&wallet.address, id, extra).await {
+                started += 1;
+            }
+        }
+        Ok(if started > 0 { "Reading: this page updates when it is done.".to_string() } else { "Already reading: this page updates when it is done.".to_string() })
+    }
+
+    /// The end of a deep reading: once everything it queued for the trader
+    /// has run, the card that promised the result is redrawn with what was
+    /// found, and alerts stop being held for it. While work remains, the
+    /// card is redrawn now and then with what was found so far.
+    pub(crate) async fn job_deep_done(self: &Arc<Self>, job: &Job) -> crate::trail::JobResult {
+        use crate::trail::JobEnd;
+        let Some(entity) = job.entity_id else { return Ok(JobEnd::Done) };
+        let Some(chat) = job.payload.get("chat").and_then(Value::as_i64) else { return Ok(JobEnd::Done) };
+        let anchor = job.payload.get("anchor").and_then(Value::as_str).unwrap_or_default().to_string();
+        let pending = self.store.pending_jobs(entity, DEEP_KINDS, self.now() + 300).await?;
+        let waiting = pending > 0 && job.attempts < HISTORY_ATTEMPTS - 2;
+        if let Some(message) = anchor.strip_prefix("m:").and_then(|m| m.parse::<i64>().ok()) {
+            // Asked for on the Money page: that page is the result.
+            if waiting {
+                return Ok(JobEnd::Later(20, job.payload.clone()));
+            }
+            if let Ok(card) = self.money_page(entity, Some("✅ <b>History read.</b>".to_string())).await {
+                edit(self.tg.as_ref(), chat, message, &card).await;
+            }
+            return Ok(JobEnd::Done);
+        }
+        if waiting {
+            // Show what has turned up since the card was last drawn.
+            let found = self.quiet.lock().get(&(chat, entity)).cloned().unwrap_or_default();
+            let shown = job.payload.get("shown").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let mut payload = job.payload.clone();
+            if found.len() > shown && anchor.starts_with("e:") {
+                self.redraw_anchor(chat, &anchor, Some(entity), &found, "⏳ <b>Reading its history.</b>", false).await;
+                payload["shown"] = json!(found.len());
+            }
+            return Ok(JobEnd::Later(20, payload));
+        }
+        let held = self.quiet.lock().remove(&(chat, entity)).unwrap_or_default();
+        if anchor.is_empty() || !self.redraw_anchor(chat, &anchor, Some(entity), &held, "✅ <b>History read.</b>", true).await {
+            // No card to land on: nothing held is lost, it goes out as it would have.
+            for (_, card) in &held {
+                self.notifier.alert(chat, card).await;
+            }
+        }
+        Ok(JobEnd::Done)
     }
 
     pub(crate) async fn cashouts_page(&self, account: &Account, id: EntityId) -> StoreResult<Card> {
@@ -702,6 +909,8 @@ impl App {
             Err(error) => (format!("Something went wrong: {error}"), None, false),
         };
         let id_of = |text: &str| text.trim_start_matches(['E', 'e']).trim_start_matches('#').parse::<EntityId>().ok().filter(|id| *id > 0);
+        // A list's page, written counted from 1; none is the first.
+        let page_of = |rest: &[&str]| rest.first().and_then(|number| number.parse::<usize>().ok()).unwrap_or(1).saturating_sub(1);
         Some(match parts {
             ["ev", id, rest @ ..] => match id_of(id) {
                 Some(id) => shown(self.trader_page(account, id, rest.first().copied(), None).await),
@@ -719,8 +928,8 @@ impl App {
                 }
                 _ => ("Unknown button.".to_string(), None, false),
             },
-            ["tc", id] => match id_of(id) {
-                Some(id) => shown(self.to_check_page(Some(id), 0).await),
+            ["tc", id, rest @ ..] => match id_of(id) {
+                Some(id) => shown(self.to_check_page(Some(id), page_of(rest)).await),
                 None => ("Unknown trader.".to_string(), None, false),
             },
             ["lw", id] => match id_of(id) {
@@ -730,6 +939,22 @@ impl App {
             ["tr", id] => match id_of(id) {
                 Some(id) => shown(self.trades_page(id).await),
                 None => ("Unknown trader.".to_string(), None, false),
+            },
+            ["mt", id] => match id_of(id) {
+                Some(id) => shown(self.money_page(id, None).await),
+                None => ("Unknown trader.".to_string(), None, false),
+            },
+            // One list of the Money page, and its page.
+            ["mt", id, list, rest @ ..] => match (id_of(id), MoneyList::from_tag(list)) {
+                (Some(id), Some(list)) => shown(self.money_list_page(id, list, page_of(rest)).await),
+                _ => ("Unknown button.".to_string(), None, false),
+            },
+            ["mu", id] => match (id_of(id), chat, message_id) {
+                (Some(id), Some(chat), Some(message_id)) => match self.read_money(id, chat, message_id).await {
+                    Ok(said) => (said, self.money_page(id, Some("⏳ <b>Reading its history.</b> This page updates when it is done.".to_string())).await.ok(), true),
+                    Err(error) => (format!("Something went wrong: {error}"), None, false),
+                },
+                _ => ("Unknown trader.".to_string(), None, false),
             },
             ["wc", address, rest @ ..] if is_solana_address(address) => shown(self.wallet_page(account, address, rest.first().copied(), None).await),
             ["wh", address, rest @ ..] if is_solana_address(address) => shown(self.history_page(address, rest.first().copied()).await),

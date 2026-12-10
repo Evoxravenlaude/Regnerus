@@ -701,13 +701,26 @@ async fn the_brain_client_speaks_the_openai_format() {
     assert_eq!((sent.method.as_str(), sent.target.as_str()), ("POST", "/v1/chat/completions"));
     assert_eq!(sent.headers.get("authorization").map(String::as_str), Some("Bearer ul_test-KEY"));
     let body: Value = serde_json::from_str(&sent.body).unwrap();
-    assert_eq!((body["model"].as_str(), body["max_tokens"].as_i64(), body["messages"][0]["content"].as_str()), (Some("deepseek-test"), Some(1200), Some("hi")));
+    assert_eq!((body["model"].as_str(), body["max_tokens"].as_i64(), body["messages"][0]["content"].as_str()), (Some("deepseek-test"), Some(4000), Some("hi")));
     assert_eq!(body["tools"][0]["function"]["name"], "wallet");
 
     // Without tools the field is left out, as some providers refuse an empty list.
     server.reply(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "plain" } }] }));
     assert_eq!(brain.chat(&[json!({ "role": "user", "content": "hi" })], &[]).await.unwrap()["content"], "plain");
     assert!(serde_json::from_str::<Value>(&server.last().body).unwrap().get("tools").is_none());
+
+    // A reasoning model that spent the whole limit before finishing is asked
+    // once more with twice the room, and that answer is the one kept.
+    let brain = brain.with_max_tokens(300);
+    server.reply(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "Wallets:\n- 8ipUGP" }, "finish_reason": "length" }] }));
+    server.reply(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "Wallets:\n- all of them" }, "finish_reason": "stop" }] }));
+    assert_eq!(brain.chat(&[json!({ "role": "user", "content": "hi" })], &[]).await.unwrap()["content"], "Wallets:\n- all of them");
+    assert_eq!(serde_json::from_str::<Value>(&server.last().body).unwrap()["max_tokens"], 600);
+    // Cut again: the answer says it is unfinished, so nobody reads half an address as whole.
+    server.reply(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "Wallets:\n- 8ipUGP" }, "finish_reason": "length" }] }));
+    server.reply(200, json!({ "choices": [{ "message": { "role": "assistant", "content": "Wallets:\n- FwySUYJVsj" }, "finish_reason": "length" }] }));
+    let cut = brain.chat(&[json!({ "role": "user", "content": "hi" })], &[]).await.unwrap();
+    assert_eq!(cut["content"], format!("Wallets:\n- FwySUYJVsj{}", regnerus::brain::CUT_SHORT));
 
     // A provider error is reported with its message and never with the key.
     server.reply(402, json!({ "error": { "message": "Insufficient available credit for this request" } }));

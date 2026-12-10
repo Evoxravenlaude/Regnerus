@@ -20,6 +20,7 @@ pub mod kind {
     pub const DIRECT_FUNDING: &str = "direct_funding";
     pub const FUNDED_LINKED: &str = "funded_linked";
     pub const SHARED_SINK: &str = "shared_sink";
+    pub const TWO_WAY: &str = "two_way";
     pub const CEX_HOP_TIGHT: &str = "cex_hop_tight";
     pub const CEX_HOP_LOOSE: &str = "cex_hop_loose";
     pub const CEX_HOP_WEAK: &str = "cex_hop_weak";
@@ -51,6 +52,7 @@ pub const KINDS: &[(&str, &str, i32, &str)] = &[
     (kind::DIRECT_FUNDING, family::FUNDING, 45, "first funds came from a linked wallet"),
     (kind::FUNDED_LINKED, family::FUNDING, 45, "it gave a linked wallet its first funds"),
     (kind::SHARED_SINK, family::FUNDING, 35, "pays into the same address as a linked wallet"),
+    (kind::TWO_WAY, family::FUNDING, 40, "money went both ways between it and the trader's wallets"),
     (kind::CEX_HOP_TIGHT, family::FUNDING, 40, "exchange withdrawal matching a deposit closely"),
     (kind::CEX_HOP_LOOSE, family::FUNDING, 20, "exchange withdrawal roughly matching a deposit"),
     (kind::CEX_HOP_WEAK, family::FUNDING, 5, "one of several withdrawals that fit a deposit"),

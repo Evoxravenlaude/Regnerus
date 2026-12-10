@@ -777,6 +777,18 @@ impl Store for PgStore {
         Ok((row.try_get("queued").map_err(db)?, row.try_get("running").map_err(db)?))
     }
 
+    async fn pending_jobs(&self, entity: EntityId, kinds: &[&str], due_by: i64) -> StoreResult<i64> {
+        let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+        let row = sqlx::query("select count(*) as n from trail_jobs where entity_id = $1 and kind = any($2) and (status = 'running' or (status = 'queued' and run_after <= $3))")
+            .bind(entity)
+            .bind(&kinds)
+            .bind(due_by)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db)?;
+        row.try_get("n").map_err(db)
+    }
+
     async fn put_doc(&self, kind: &str, key: &str, value: &Value, now: i64) -> StoreResult<()> {
         sqlx::query("insert into docs (kind, key, value, updated_at) values ($1, $2, $3, $4) on conflict (kind, key) do update set value = excluded.value, updated_at = excluded.updated_at")
             .bind(kind)

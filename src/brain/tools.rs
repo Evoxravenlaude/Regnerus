@@ -21,6 +21,9 @@ use crate::util::is_solana_address;
 
 /// The most a tool result may add to the model's context, in characters.
 pub const RESULT_CHARS: usize = 4_000;
+/// Counterparties the money tool lists: the trader's own and possible
+/// wallets first, then by money moved.
+const MONEY_ROWS: usize = 22;
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({ "type": "function", "function": { "name": name, "description": description, "parameters": { "type": "object", "properties": properties, "required": required } } })
@@ -48,6 +51,12 @@ pub fn schemas() -> Vec<Value> {
             address.clone(),
             &["address"],
         ),
+        tool(
+            "money",
+            "A tracked trader's money over the WHOLE history of its wallets, however old: every address its wallets sent plain SOL or dollars to or received them from, each with what it is (own wallet, possible wallet, exchange, deposit address, service, unknown) and the totals out and in. Also the payment services that gave it a new address for every payment. This is where wallets it funded months ago, the exchanges it withdrew from and its deposit addresses show. Free; it reads what the bot has already read, and says when that reading is still running or was never started.",
+            json!({ "id": { "type": "integer", "description": "The entity id, the number in E#12." } }),
+            &["id"],
+        ),
         tool("funder", "Who first funded this address, with SOL or dollars (USDC, USDT), and what that funder is. Up to 6 calls.", address.clone(), &["address"]),
         tool(
             "flows",
@@ -69,7 +78,7 @@ pub fn schemas() -> Vec<Value> {
         ),
         tool(
             "scan",
-            "Queue a full scan of an address's trail (30 days, 2 hops). It runs in the background and its card goes straight to the user; you do not see the result in this turn.",
+            "Queue a full scan of an address's trail (30 days, 2 hops). For a wallet of a tracked trader it also reads the wallet's whole history, which the money tool then shows. It runs in the background and its card goes straight to the user; you do not see the result in this turn.",
             address.clone(),
             &["address"],
         ),
@@ -141,6 +150,7 @@ impl App {
                 Ok(address) => Ok(json!({ "address": address, "service": self.service_check(&address).await, "label": label_of(self, &address) })),
                 Err(e) => Err(e),
             },
+            "money" => self.tool_money(args).await,
             "funder" => self.tool_funder(args).await,
             "flows" => self.tool_flows(args).await,
             "deposit_test" => self.tool_deposit_test(args).await,
@@ -183,7 +193,12 @@ impl App {
             .take(15)
             .map(|e| json!({ "entity": e.entity_id, "kind": e.kind, "family": e.family, "points": e.points, "details": sanitize(&e.details) }))
             .collect();
-        let deposit = self.store.deposit(&address).await.map_err(fail)?.map(|d| json!({ "entity": d.entity_id, "exchange": d.exchange, "status": d.status.as_str(), "senders": d.senders }));
+        let deposit = self
+            .store
+            .deposit(&address)
+            .await
+            .map_err(fail)?
+            .map(|d| json!({ "entity": d.entity_id, "exchange": crate::bot::case::exchange_title(&d.exchange), "status": d.status.as_str(), "senders": d.senders }));
         Ok(json!({
             "address": address,
             "state": wallet.as_ref().map(|w| w.state.as_str()).unwrap_or("unknown"),
@@ -211,9 +226,69 @@ impl App {
             .map_err(fail)?
             .into_iter()
             .take(20)
-            .map(|d| json!({ "address": d.address, "exchange": d.exchange, "status": d.status.as_str(), "senders": d.senders }))
+            .map(|d| json!({ "address": d.address, "exchange": crate::bot::case::exchange_title(&d.exchange), "status": d.status.as_str(), "senders": d.senders }))
             .collect();
         Ok(json!({ "id": id, "label": entity.label, "status": entity.status.as_str(), "copyable": entity.copyable, "wallets": wallets, "deposit_addresses": deposits }))
+    }
+
+    async fn tool_money(&self, args: &Value) -> Result<Value, Value> {
+        use crate::bot::case::Party;
+        let id = entity_arg(args)?;
+        let Some(view) = self.money_view(id, None).await.map_err(|e| error(e.to_string()))? else { return Err(error(format!("there is no entity E#{id}"))) };
+        if !view.enabled {
+            return Err(error("reading whole histories is switched off on this bot"));
+        }
+        if view.wallets_read == 0 {
+            return Ok(
+                json!({ "entity": id, "history_read": false, "still_reading": view.reading, "note": if view.reading { "the history is being read now; ask again in a few minutes" } else { "the history has not been read; the user can press Money, then Read its history, on the trader's card" } }),
+            );
+        }
+        let sol = |lamports: u64| (lamports as f64 / 1e7).round() / 100.0;
+        let usd = |raw: u64| (raw as f64 / 1e4).round() / 100.0;
+        let mut rows = Vec::new();
+        for row in view.rows.iter().take(MONEY_ROWS) {
+            let is = match &row.standing {
+                Party::Own => "own wallet (linked)".to_string(),
+                Party::Possible(score) => format!("possible wallet, score {score}"),
+                Party::RuledOut => "ruled out as its wallet".to_string(),
+                Party::Other(entity) => format!("wallet of another trader, E#{entity}"),
+                Party::Exchange(name) => format!("{name} exchange wallet"),
+                Party::Service(name) => format!("service: {name}"),
+                Party::Deposit(name, status) => format!("{name} deposit address, {}", status.as_str()),
+                Party::Unknown => "unknown".to_string(),
+            };
+            let mut item = json!({ "address": row.who, "is": is });
+            for (side, (lamports, usd_raw, txs)) in [("out", row.sent), ("in", row.got)] {
+                if txs > 0 {
+                    item[format!("{side}_payments")] = json!(txs);
+                    if lamports > 0 {
+                        item[format!("{side}_sol")] = json!(sol(lamports));
+                    }
+                    if usd_raw > 0 {
+                        item[format!("{side}_usd")] = json!(usd(usd_raw));
+                    }
+                }
+            }
+            if let Some(last) = row.last {
+                item["last_days_ago"] = json!((view.now - last).max(0) / 86_400);
+            }
+            rows.push(item);
+        }
+        let one_times: Vec<Value> = view.one_times.iter().take(6).map(|o| json!({ "service": o.service, "addresses": o.count, "sol": sol(o.lamports), "usd": usd(o.usd_raw), "note": "one address per payment; they are the service's, not the trader's wallets" })).collect();
+        Ok(json!({
+            "entity": id,
+            "history_read": true,
+            "wallets_read": view.wallets_read,
+            "wallets_linked": view.wallets_linked,
+            "transactions_read": view.read,
+            "whole_history": view.whole,
+            "back_days": view.oldest_at.map(|at| (view.now - at).max(0) / 86_400),
+            "still_reading": view.reading,
+            "counted": "plain sends of SOL, USDC and USDT; swaps are not counted",
+            "counterparties": rows,
+            "more_counterparties": view.rows.len().saturating_sub(MONEY_ROWS),
+            "one_time_services": one_times,
+        }))
     }
 
     async fn tool_funder(&self, args: &Value) -> Result<Value, Value> {
@@ -265,7 +340,7 @@ impl App {
         let personal = senders.len() <= self.settings.deposit_max_senders;
         let sweep = self.sweep_target(&sample).await;
         let sweeps = match &sweep {
-            Some(Sweep::Named(exchange)) => json!({ "kind": "named_exchange", "exchange": exchange }),
+            Some(Sweep::Named(exchange)) => json!({ "kind": "named_exchange", "exchange": crate::bot::case::exchange_title(exchange) }),
             Some(Sweep::Unnamed(service)) => json!({ "kind": "unnamed_service", "service": service }),
             None => json!({ "kind": "none" }),
         };

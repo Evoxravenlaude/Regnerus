@@ -121,8 +121,11 @@ fn equip(app: &Arc<App>) -> Result<(), String> {
     }
     // The brain answers free-text questions and, when set, is the reviewer too.
     if !settings.brain_url.is_empty() && !settings.brain_api_key.is_empty() {
-        let brain: Arc<dyn regnerus::brain::ChatModel> =
-            Arc::new(regnerus::brain::OpenAiChat::new(&settings.brain_url, &settings.brain_api_key, &settings.brain_model).map_err(|e| format!("could not build the model client: {e}"))?);
+        let brain: Arc<dyn regnerus::brain::ChatModel> = Arc::new(
+            regnerus::brain::OpenAiChat::new(&settings.brain_url, &settings.brain_api_key, &settings.brain_model)
+                .map_err(|e| format!("could not build the model client: {e}"))?
+                .with_max_tokens(settings.brain_max_tokens),
+        );
         app.set_reviewer(Arc::new(regnerus::brain::BrainReviewer::new(brain.clone())));
         app.set_brain(brain);
         let host = settings.brain_url.split("://").nth(1).and_then(|rest| rest.split('/').next()).unwrap_or("?");

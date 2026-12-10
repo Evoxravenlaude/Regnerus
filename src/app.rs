@@ -220,13 +220,14 @@ impl App {
         (self.clock)()
     }
 
-    /// Admin-added labels from the database, laid over the seed.
+    /// Labels from the database, laid over the seed: an admin's replace a
+    /// seeded one, the bot's own guesses do not.
     pub async fn load_labels(&self) -> usize {
         match self.store.labels().await {
             Ok(labels) => {
                 let count = labels.len();
                 for label in labels {
-                    self.labels.set(label);
+                    self.labels.lay(label);
                 }
                 count
             }

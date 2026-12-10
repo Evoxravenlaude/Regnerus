@@ -22,7 +22,7 @@ use crate::store::StoreResult;
 /// `docs` kind of a held deposit address, keyed by the address.
 pub const HELD: &str = "pendingdep";
 /// `docs` kind recording that the admins were asked about a service.
-const ASKED: &str = "labelask";
+pub(crate) const ASKED: &str = "labelask";
 
 impl App {
     /// Holds a personal deposit address of an unnamed service: its senders
@@ -76,6 +76,7 @@ impl App {
                 continue;
             }
             promoted += 1;
+            self.enqueue("payers", &deposit.address, Some(deposit.entity_id), json!({}), 0).await;
             let senders = record.get("senders").and_then(Value::as_array).cloned().unwrap_or_default();
             for sender in senders.iter().filter_map(Value::as_str) {
                 let own = self.store.wallet(sender).await?.is_some_and(|w| w.state == WalletState::Linked && w.entity_id == Some(deposit.entity_id));
