@@ -89,6 +89,12 @@ pub async fn serve(app: Arc<App>, stopped: watch::Receiver<bool>) {
             let mut minute = tokio::time::interval(Duration::from_secs(60));
             backfill.tick().await; // the connect already ran a pass
             minute.tick().await;
+            // An upgrade can bring names for exchanges the admins were asked about.
+            match app.name_held().await {
+                Ok(0) => {}
+                Ok(named) => log::info!("{named} held deposit addresses are at exchanges known by name now: watched from here on"),
+                Err(error) => log::warn!("could not settle the held deposit addresses: {error}"),
+            }
             let mut announced_down = false;
             loop {
                 tokio::select! {

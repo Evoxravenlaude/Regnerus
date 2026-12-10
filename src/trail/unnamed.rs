@@ -92,6 +92,28 @@ impl App {
         Ok(promoted)
     }
 
+    /// Deposit addresses held for a service the label book has a name for
+    /// by now (the built-in exchange list grew in an upgrade, or the labels
+    /// file did) take that name, as if an admin had given it, and nobody is
+    /// left waiting on the question. Run at startup. Returns how many
+    /// became tripwires.
+    pub async fn name_held(self: &Arc<Self>) -> StoreResult<usize> {
+        let mut services = std::collections::BTreeSet::new();
+        for (_, record) in self.store.docs(HELD, "", 5_000).await? {
+            if let Some(service) = record.get("service").and_then(Value::as_str) {
+                services.insert(service.to_string());
+            }
+        }
+        let mut promoted = 0;
+        for service in services {
+            let Some(exchange) = self.exchange_of(&service) else { continue };
+            promoted += self.promote_unnamed(&service, &exchange).await?;
+            self.store.delete_doc(ASKED, &service).await?;
+            log::info!("{service} is known as {exchange} now: the deposit addresses held for it are named");
+        }
+        Ok(promoted)
+    }
+
     /// An admin says `service` is not an exchange. It stays a service (a hub,
     /// never anyone's wallet), and the deposit addresses held for it are set
     /// aside: no tripwire. The lead evidence their senders got stays a lead.

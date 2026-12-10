@@ -813,6 +813,29 @@ async fn held_deposit() -> (Harness, String, String, String) {
 }
 
 #[tokio::test]
+async fn a_held_deposit_address_takes_the_name_once_the_label_book_knows_its_exchange() {
+    let (h, svc, deposit, sibling) = held_deposit().await;
+    assert!(h.store.doc("labelask", &svc).await.unwrap().is_some(), "the admins were asked");
+    // Nothing is known about the service yet: starting up settles nothing.
+    assert_eq!(h.app.name_held().await.unwrap(), 0);
+    assert_eq!(h.store.deposit(&deposit).await.unwrap().unwrap().status, DepositStatus::Pending);
+
+    // An upgrade brings a longer built-in list, and the service is on it.
+    h.app.labels.set(Label { address: svc.clone(), class: LabelClass::CexHot, name: "Kraken 3".into(), source: "seed".into() });
+    assert_eq!(h.app.name_held().await.unwrap(), 1);
+    let named = h.store.deposit(&deposit).await.unwrap().unwrap();
+    assert_eq!((named.status, named.exchange.as_str()), (DepositStatus::Qualified, "kraken"));
+    let wallet = h.store.wallet(&sibling).await.unwrap().unwrap();
+    assert_eq!((wallet.state, wallet.linked_by), (WalletState::Linked, Some(LinkedBy::Proof)), "its other payer is proven, as when an admin names it");
+    assert_eq!(h.store.doc("pendingdep", &deposit).await.unwrap(), None);
+    assert_eq!(h.store.doc("labelask", &svc).await.unwrap(), None, "nobody is left waiting on the question");
+    use regnerus::chain::solana::stream::AddressSource;
+    assert!(h.app.addresses().await.contains(&deposit), "a tripwire now");
+    // And a second start has nothing left to do.
+    assert_eq!(h.app.name_held().await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn the_exchange_is_picked_with_a_button_and_the_deposit_becomes_the_tripwire() {
     let (h, svc, deposit, sibling) = held_deposit().await;
     // The question is about the deposit address: which exchange is it at?
